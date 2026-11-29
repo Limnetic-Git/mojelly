@@ -111,6 +111,15 @@ else
     FAILED_TESTS=$((FAILED_TESTS + 1))
 fi
 
+echo -e "${BLUE}--- Redirect Integration Suite ---${NC}"
+_kill_server
+if python3 tests/test_redirect_e2e.py; then
+    echo -e "${GREEN}✔ Redirect Suite passed${NC}\n"
+else
+    echo -e "${RED}✘ Redirect Suite failed${NC}\n"
+    FAILED_TESTS=$((FAILED_TESTS + 1))
+fi
+
 echo -e "${BLUE}=========================================="
 if [ $FAILED_TESTS -eq 0 ]; then
     echo -e "${GREEN}🎉 All test suites passed successfully! (100% Coverage)${NC}"
