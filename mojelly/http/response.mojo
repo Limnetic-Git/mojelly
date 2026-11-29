@@ -5,12 +5,31 @@ struct HTTPResponse:
     var headers: Dict[String, String]
     var cookies: List[String]
 
-    def __init__(out self, status: Int32 = 200, body: String = ""):
+    def __init__(out self, status: Int32 = 200, var body: String = ""):
         self.status = status
-        self.body = body
+        self.body = body^
         self.content_type = "text/plain"
         self.headers = Dict[String, String]()
         self.cookies = List[String]()
+
+    @staticmethod
+    def redirect(
+        location: String,
+        status: Int32 = 302,
+        var body: String = "",
+    ) -> HTTPResponse:
+        var code = status
+        if (
+            code != 301
+            and code != 302
+            and code != 303
+            and code != 307
+            and code != 308
+        ):
+            code = 302
+        var resp = HTTPResponse(code, body^)
+        resp.set_header("Location", location)
+        return resp^
 
     def set_json(mut self):
         self.content_type = "application/json"
@@ -102,6 +121,14 @@ def _strip_crlf(s: String) -> String:
     return res^
 
 
+def redirect(
+    location: String,
+    status: Int32 = 302,
+    var body: String = "",
+) -> HTTPResponse:
+    return HTTPResponse.redirect(location, status, body^)
+
+
 def get_status_phrase(status: Int32) -> String:
     if status == 200:
         return "OK"
@@ -115,8 +142,14 @@ def get_status_phrase(status: Int32) -> String:
         return "Moved Permanently"
     elif status == 302:
         return "Found"
+    elif status == 303:
+        return "See Other"
     elif status == 304:
         return "Not Modified"
+    elif status == 307:
+        return "Temporary Redirect"
+    elif status == 308:
+        return "Permanent Redirect"
     elif status == 400:
         return "Bad Request"
     elif status == 401:
