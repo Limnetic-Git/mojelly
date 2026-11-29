@@ -180,20 +180,25 @@ def nul_body_test(mut req: HTTPRequest) -> HTTPResponse:
 def echo_test(mut req: HTTPRequest) -> HTTPResponse:
     return HTTPResponse(200, String(req.body.byte_length()) + ":" + req.body)
 
+
 # Some redirects
 def redirect_default_handler(req: HTTPRequest) -> HTTPResponse:
     return HTTPResponse.redirect("/json")
 
+
 def redirect_permanent_handler(req: HTTPRequest) -> HTTPResponse:
     return HTTPResponse.redirect("/json", 301)
 
+
 def redirect_temporary_preserve_handler(req: HTTPRequest) -> HTTPResponse:
     return HTTPResponse.redirect("/json", 307)
+
 
 def redirect_with_cookie_handler(req: HTTPRequest) -> HTTPResponse:
     var resp = HTTPResponse.redirect("/json", 302)
     resp.set_cookie("flash", "ok", path="/")
     return resp^
+
 
 def main():
     var router = RouterHandlers()

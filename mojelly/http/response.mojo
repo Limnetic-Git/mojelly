@@ -120,6 +120,7 @@ def _strip_crlf(s: String) -> String:
         res += String(StringSlice(unsafe_from_utf8=bytes[chunk_start:n]))
     return res^
 
+
 def redirect(
     location: String,
     status: Int32 = 302,
