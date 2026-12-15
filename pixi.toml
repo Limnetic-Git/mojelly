@@ -12,7 +12,7 @@ version = "0.6.0"
 
 [dependencies]
 mojo = "==1.2.0"
-emberjson = { git = "https://github.com/bgreni/EmberJson.git", tag = "0.5.0" }
+emberjson = { git = "https://github.com/bgreni/EmberJson.git", tag = "0.5.1" }
 
 [tasks]
 build = "bash build.sh"
