@@ -1,3 +1,8 @@
+# Mojelly — лицензия MIT, © 2026 Limnetic (LICENSE).
+# Mojolt — лицензия MIT, © 2026 ersh04 (licenses/Mojolt-MIT.txt).
+# mojo-websockets — лицензия MIT, © 2024 Manuel Saelices
+# (licenses/mojo-websockets-MIT.txt).
+
 from mojelly.core.router_builder import RouterBuilder
 from std.testing import assert_equal
 
@@ -11,12 +16,13 @@ def test_router_builder() raises:
     builder.post("/login", "login_handler")
     builder.put("/profile", "profile_update_handler")
     builder.delete("/account", "account_delete_handler")
+    builder.websocket("/ws", "echo")
 
     var paths = builder.get_paths()
     var handlers = builder.get_handler_names()
 
-    assert_equal(len(paths), 4)
-    assert_equal(len(handlers), 4)
+    assert_equal(len(paths), 5)
+    assert_equal(len(handlers), 5)
 
     assert_equal(paths[0], "/home")
     assert_equal(handlers[0], "home_handler")
@@ -29,6 +35,8 @@ def test_router_builder() raises:
 
     assert_equal(paths[3], "/account")
     assert_equal(handlers[3], "account_delete_handler")
+    assert_equal(paths[4], "/ws")
+    assert_equal(handlers[4], "echo")
 
 
 def test_builder_returns_independent_copies() raises:

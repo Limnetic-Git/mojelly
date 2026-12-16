@@ -1,3 +1,8 @@
+# Mojelly — лицензия MIT, © 2026 Limnetic (LICENSE).
+# Mojolt — лицензия MIT, © 2026 ersh04 (licenses/Mojolt-MIT.txt).
+# mojo-websockets — лицензия MIT, © 2024 Manuel Saelices
+# (licenses/mojo-websockets-MIT.txt).
+
 from generator import (
     strip_source_comment,
     parenthesis_balance,
@@ -96,13 +101,18 @@ def plain_handler(req: HTTPRequest) -> HTTPResponse:
 def main():
     var router = RouterHandlers()
     router.get("/plain", plain_handler)
+    router.websocket("/plain", echo)
     router.post("/test", test_handler)
 """
     var routes = extract_handlers(sample_code)
     assert_equal(routes.get("GET:/plain", ""), "plain_handler")
     assert_equal(routes.get("POST:/test", ""), "test_handler")
 
+    assert_equal(routes.get("WS:/plain", ""), "echo")
     var dtos = extract_handler_dtos(sample_code)
+    var code = generate_routes_code(routes, dtos)
+    assert_true('router_ptr[].websocket("/plain", echo)' in code)
+    assert_false('router_ptr[].add("WS"' in code)
     assert_equal(dtos.get("test_handler", ""), "UserDTO")
     assert_equal(dtos.get("plain_handler", ""), "")
 

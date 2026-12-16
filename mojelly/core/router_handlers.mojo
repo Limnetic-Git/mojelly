@@ -1,5 +1,11 @@
+# Mojelly — лицензия MIT, © 2026 Limnetic (LICENSE).
+# Mojolt — лицензия MIT, © 2026 ersh04 (licenses/Mojolt-MIT.txt).
+# mojo-websockets — лицензия MIT, © 2024 Manuel Saelices
+# (licenses/mojo-websockets-MIT.txt).
+
 from mojelly.http.request import HTTPRequest
 from mojelly.http.response import HTTPResponse
+from mojelly.websocket import WebSocketHandler
 
 
 comptime Handler = def(mut HTTPRequest) thin -> HTTPResponse
@@ -173,6 +179,7 @@ struct RouterHandlers:
 
     var patterns: List[CompiledPattern]
     var upload_routes: Dict[String, Bool]
+    var websockets: Dict[String, WebSocketHandler]
     var static_mounts: Dict[String, String]
 
     def __init__(out self):
@@ -184,6 +191,7 @@ struct RouterHandlers:
         self._exact_patch = Dict[String, Handler]()
         self.patterns = List[CompiledPattern]()
         self.upload_routes = Dict[String, Bool]()
+        self.websockets = Dict[String, WebSocketHandler]()
         self.static_mounts = Dict[String, String]()
 
     def _insert_exact(
@@ -222,6 +230,9 @@ struct RouterHandlers:
             return
 
         self.patterns.append(compiled.take())
+
+    def websocket(mut self, path: String, handler: WebSocketHandler):
+        self.websockets[path] = handler
 
     def get(mut self, path: String, handler: Handler):
         self.add("GET", path, handler)

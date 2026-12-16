@@ -1,8 +1,18 @@
 #!/bin/bash
+# Mojelly — лицензия MIT, © 2026 Limnetic (LICENSE).
+# Mojolt — лицензия MIT, © 2026 ersh04 (licenses/Mojolt-MIT.txt).
+# mojo-websockets — лицензия MIT, © 2024 Manuel Saelices
+# (licenses/mojo-websockets-MIT.txt).
 
 set -e
 
-USE_PIXI=true
+# Внутри Flatpak используем уже установленное окружение проекта.
+if [[ -f /.flatpak-info && -x .pixi/envs/default/bin/mojo && -z "${USE_PIXI:-}" ]]; then
+    export PATH="$PWD/.pixi/envs/default/bin:$PATH"
+    export MODULAR_HOME="$PWD/.pixi/envs/default/share/max"
+    USE_PIXI=false
+fi
+USE_PIXI="${USE_PIXI:-true}"
 MOJO_VERSION="1.2.0"
 SHOW_WARNINGS=false
 
@@ -81,6 +91,15 @@ CC="${CC:-gcc}"
 ARCH_FLAGS="${MOJELLY_ARCH_FLAGS:--march=native -mtune=native}"
 COMMON_CFLAGS="-O3 $ARCH_FLAGS -pipe -fPIC -ftls-model=initial-exec -fno-plt -pthread"
 
+# Подключаем только недостающие зависимости из системы за пределами Flatpak.
+HTTP_LINK_FLAGS="-Xlinker -luv -Xlinker -lllhttp"
+if [[ -f /.flatpak-info && ! -f /usr/include/uv.h && -f /run/host/usr/include/uv.h && -f /run/host/usr/include/llhttp.h ]]; then
+    COMMON_CFLAGS+=" -idirafter /run/host/usr/include"
+    mkdir -p build/flatpak/lib
+    ln -sfn /run/host/usr/lib/libuv.so* /run/host/usr/lib/libllhttp.so* build/flatpak/lib/
+    HTTP_LINK_FLAGS='-Xlinker -L./build/flatpak/lib -Xlinker -luv -Xlinker -lllhttp -Xlinker -rpath -Xlinker $ORIGIN/build/flatpak/lib'
+fi
+
 NEED_REBUILD=false
 
 if [ ! -f "lib/libmojelly.a" ]; then
@@ -149,9 +168,32 @@ fi
 ls -la lib/libmojelly.a 2>/dev/null || echo "⚠️ libmojelly.a not found!"
 
 echo ""
-echo "📢 Calling for server-code generator..."
 mkdir -p build
 
+echo "📦 Building Mojolt..."
+MOJOLT_REV=a5d261d0d8960d8373c03535000f0041f851ca07
+MOJOLT_SHA256=fddacfb3561bd5c1d33bfe3e0bac139a522c49917b33a9035256bae88df8fbc2
+if [ -z "${MOJOLT_DIR:-}" ]; then
+    if [ -f mojolt/scripts/build.py ]; then
+        MOJOLT_DIR=mojolt
+    else
+        MOJOLT_DIR="build/mojolt-$MOJOLT_REV"
+        if [ ! -d "$MOJOLT_DIR" ]; then
+            archive="build/mojolt-$MOJOLT_REV.tar.gz"
+            curl -fsSL --retry 3 "https://codeload.github.com/ersh04/mojolt/tar.gz/$MOJOLT_REV" -o "$archive"
+            echo "$MOJOLT_SHA256  $archive" | sha256sum -c -
+            tar -xzf "$archive" -C build
+        fi
+    fi
+fi
+mojolt_build=(python3 "$MOJOLT_DIR/scripts/build.py" --mojo mojo --build-dir "$PWD/build/mojolt" native package)
+if [ "$USE_PIXI" = true ]; then
+    pixi run "${mojolt_build[@]}"
+else
+    "${mojolt_build[@]}"
+fi
+
+echo "📢 Calling for server-code generator..."
 run_mojo run generator.mojo
 
 echo ""
@@ -164,18 +206,17 @@ fi
 
 LINK_FLAGS="-Xlinker -L./lib \
     -Xlinker -L/usr/local/lib \
-    -Xlinker -lmojelly \
-    -Xlinker -luv \
-    -Xlinker -lllhttp \
+    -Xlinker -lmojelly -Xlinker ./build/mojolt/libmojolt_native.a \
+    $HTTP_LINK_FLAGS \
     -Xlinker -lssl \
     -Xlinker -lcrypto \
     -Xlinker -lpthread \
     -Xlinker -ldl"
 
 if [ "$SHOW_WARNINGS" = true ]; then
-    run_mojo build -I. -I examples build/app_generated.mojo -O3 -o server $LINK_FLAGS
+    run_mojo build -I build/mojolt -I. -I examples build/app_generated.mojo -O3 -o server $LINK_FLAGS
 else
-    run_mojo build --disable-warnings -I. -I examples build/app_generated.mojo -O3 -o server $LINK_FLAGS
+    run_mojo build --disable-warnings -I build/mojolt -I. -I examples build/app_generated.mojo -O3 -o server $LINK_FLAGS
 fi
 
 echo ""

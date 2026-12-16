@@ -1,3 +1,8 @@
+# Mojelly — лицензия MIT, © 2026 Limnetic (LICENSE).
+# Mojolt — лицензия MIT, © 2026 ersh04 (licenses/Mojolt-MIT.txt).
+# mojo-websockets — лицензия MIT, © 2024 Manuel Saelices
+# (licenses/mojo-websockets-MIT.txt).
+
 """Shared helpers for the end-to-end test suites.
 
 Every suite starts its own ./server (port 8080), speaks HTTP over raw

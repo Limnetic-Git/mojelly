@@ -1,3 +1,9 @@
+# Mojelly — лицензия MIT, © 2026 Limnetic (LICENSE).
+# Mojolt — лицензия MIT, © 2026 ersh04 (licenses/Mojolt-MIT.txt).
+# mojo-websockets — лицензия MIT, © 2024 Manuel Saelices
+# (licenses/mojo-websockets-MIT.txt).
+
+
 struct RouterBuilder:
     var paths: List[String]
     var handler_names: List[String]
@@ -5,6 +11,10 @@ struct RouterBuilder:
     def __init__(out self):
         self.paths = List[String]()
         self.handler_names = List[String]()
+
+    def websocket(mut self, path: String, handler_name: String):
+        self.paths.append(path)
+        self.handler_names.append(handler_name)
 
     def get(mut self, path: String, handler_name: String):
         self.paths.append(path)

@@ -1,3 +1,9 @@
+/* Mojelly — лицензия MIT, © 2026 Limnetic (LICENSE).
+ * Mojolt — лицензия MIT, © 2026 ersh04 (licenses/Mojolt-MIT.txt).
+ * mojo-websockets — лицензия MIT, © 2024 Manuel Saelices
+ * (licenses/mojo-websockets-MIT.txt).
+ */
+
 #define _GNU_SOURCE
 #include "multipart_parser.h"
 #include <arpa/inet.h>
@@ -512,6 +518,13 @@ typedef struct {
   int file_count;
 } multipart_state_t;
 
+extern int32_t mojo_ws_open(void *router, const char *url, size_t url_len,
+                            const char *headers, size_t headers_len,
+                            size_t limit, void **session);
+extern int32_t mojo_ws_feed(void *session, const char *data, size_t size,
+                            const char **output, size_t *length);
+extern void mojo_ws_free(void *session);
+
 typedef struct client_ctx {
   uv_tcp_t client;
   llhttp_t parser;
@@ -528,6 +541,7 @@ typedef struct client_ctx {
   int keep_alive;
   int processing;
   void *router;
+  void *websocket;
   int reject_status;
   uint64_t last_active_ms;
   uint64_t request_started_ms;
@@ -669,6 +683,8 @@ static client_ctx_t *ctx_alloc(void) {
 static void ctx_free(client_ctx_t *c) {
   if (!c)
     return;
+  if (UNLIKELY(c->websocket != NULL))
+    mojo_ws_free(c->websocket);
   if (UNLIKELY(c->mp != NULL)) {
     mp_state_free(c->mp);
     c->mp = NULL;
@@ -947,6 +963,8 @@ static inline void conn_unlink(client_ctx_t *ctx) {
 /* ================= forward ================= */
 
 static void on_close_c(uv_handle_t *handle);
+static void alloc_buffer_c(uv_handle_t *handle, size_t suggested_size,
+                           uv_buf_t *buf);
 static void on_read_c(uv_stream_t *client, ssize_t nread, const uv_buf_t *buf);
 static void send_response(uv_tcp_t *client, const char *response, size_t len,
                           int keep_alive, int owned);
@@ -1652,6 +1670,12 @@ static void finish_write(write_req_t *wr, int status) {
   client_ctx_t *ctx = (client_ctx_t *)client->data;
   if (status != 0 || !keep_alive) {
     uv_close((uv_handle_t *)client, on_close_c);
+    return;
+  }
+  if (ctx != NULL && ctx->websocket != NULL) {
+    ctx->processing = 0;
+    if (uv_read_start((uv_stream_t *)client, alloc_buffer_c, on_read_c) != 0)
+      uv_close((uv_handle_t *)client, on_close_c);
     return;
   }
   if (ctx != NULL) {
@@ -2446,6 +2470,13 @@ static int on_headers_complete_c(llhttp_t *parser) {
   }
   ctx->header_state = HEADER_STATE_NONE;
   ctx->keep_alive = llhttp_should_keep_alive(parser);
+  if (UNLIKELY(parser->upgrade)) {
+    if (parser->method != HTTP_GET || parser->http_major != 1 ||
+        parser->http_minor != 1 || (parser->flags & F_TRANSFER_ENCODING) ||
+        ((parser->flags & F_CONTENT_LENGTH) && parser->content_length != 0))
+      return -1;
+    return 0;
+  }
 
   if (UNLIKELY(ctx->ct_value_len >= 19 && ctx->headers.data != NULL)) {
     const char *p = ctx->headers.data + ctx->ct_value_start;
@@ -2499,6 +2530,8 @@ static int on_body_c(llhttp_t *parser, const char *at, size_t length) {
 }
 
 static int on_message_complete_c(llhttp_t *parser) {
+  if (UNLIKELY(parser->upgrade))
+    return 0;
   client_ctx_t *ctx = (client_ctx_t *)parser->data;
 
   if (UNLIKELY(ctx->mp != NULL && ctx->mp->error)) {
@@ -2549,6 +2582,49 @@ static NOINLINE void send_parse_error(client_ctx_t *ctx) {
   send_response(&ctx->client, resp, len, 0, MOJO_RESP_BORROWED);
 }
 
+static void websocket_feed(client_ctx_t *ctx, const char *data, size_t len) {
+  const char *output = NULL;
+  size_t size = 0;
+  int keep = mojo_ws_feed(ctx->websocket, data, len, &output, &size);
+  if (size > UINT_MAX || (!size && !keep)) {
+    uv_close((uv_handle_t *)&ctx->client, on_close_c);
+    return;
+  }
+  if (!size)
+    return;
+
+  send_response(&ctx->client, output, size, keep, MOJO_RESP_SCRATCH);
+  /* Пока libuv дописывает ответ, новые кадры остаются в сокете. */
+  if (ctx->processing)
+    uv_read_stop((uv_stream_t *)&ctx->client);
+}
+
+static void websocket_upgrade(client_ctx_t *ctx, const char *end) {
+  const char *next = llhttp_get_error_pos(&ctx->parser);
+  if (!next || next > end || !ctx->router) {
+    send_parse_error(ctx);
+    return;
+  }
+  int status = mojo_ws_open(ctx->router, ctx->url.data, ctx->url.len,
+                            ctx->headers.data, ctx->headers.len,
+                            g_max_body_size, &ctx->websocket);
+  if (status != 101) {
+    uv_read_stop((uv_stream_t *)&ctx->client);
+    if (status == 404) {
+      static const char missing[] = "HTTP/1.1 404 Not Found\r\nContent-Length: "
+                                    "0\r\nConnection: close\r\n\r\n";
+      send_response(&ctx->client, missing, sizeof(missing) - 1, 0,
+                    MOJO_RESP_BORROWED);
+    } else {
+      send_parse_error(ctx);
+    }
+    return;
+  }
+  reset_request_state_inline(ctx);
+  /* Следующий после заголовков байт уже принадлежит первому кадру. */
+  websocket_feed(ctx, next, (size_t)(end - next));
+}
+
 static void execute_http_data(client_ctx_t *ctx, const char *data, size_t len) {
   size_t pos = 0;
 
@@ -2597,6 +2673,10 @@ static void execute_http_data(client_ctx_t *ctx, const char *data, size_t len) {
   if (LIKELY(err == HPE_OK))
     return;
 
+  if (err == HPE_PAUSED_UPGRADE) {
+    websocket_upgrade(ctx, ll_data + ll_len);
+    return;
+  }
   if (err == HPE_PAUSED) {
     if (ctx->processing && !uv_is_closing((uv_handle_t *)&ctx->client)) {
       const char *err_pos = llhttp_get_error_pos(&ctx->parser);
@@ -2628,6 +2708,10 @@ static void on_read_c(uv_stream_t *client, ssize_t nread, const uv_buf_t *buf) {
       return;
     uint64_t now = uv_now(client->loop);
     idle_touch(ctx, now);
+    if (UNLIKELY(ctx->websocket != NULL)) {
+      websocket_feed(ctx, buf->base, (size_t)nread);
+      return;
+    }
     if (ctx->request_started_ms == 0 && !ctx->processing)
       ctx->request_started_ms = now;
 

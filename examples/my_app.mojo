@@ -1,6 +1,12 @@
+# Mojelly — лицензия MIT, © 2026 Limnetic (LICENSE).
+# Mojolt — лицензия MIT, © 2026 ersh04 (licenses/Mojolt-MIT.txt).
+# mojo-websockets — лицензия MIT, © 2024 Manuel Saelices
+# (licenses/mojo-websockets-MIT.txt).
+
 from mojelly.http.request import HTTPRequest
 from mojelly.http.response import HTTPResponse
 from mojelly.core.router_handlers import RouterHandlers
+from mojelly.websocket import WebSocketMessage
 from dto import UserDTO
 from test_html_page import test_html_page, test_css
 from test_handlers import dto_validation_test, user_handler
@@ -200,9 +206,14 @@ def redirect_with_cookie_handler(req: HTTPRequest) -> HTTPResponse:
     return resp^
 
 
+def websocket_echo(var message: WebSocketMessage) -> WebSocketMessage:
+    return message^
+
+
 def main():
     var router = RouterHandlers()
 
+    router.websocket("/ws", websocket_echo)
     router.get("/", hello_world)
     router.get("/json", json_test)
     router.get("/html", html_page_test)

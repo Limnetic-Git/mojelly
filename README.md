@@ -26,6 +26,61 @@ And Mojo is young lang, very powerful with simple syntax.
 So, it was cool challenge for me. Mojelly is created to be fast-enough, 
 simple to use and easy to contribute, that makes it good choice to you to join the project!
 
+## WebSockets with Mojolt
+
+The example in [examples/my_app.mojo](examples/my_app.mojo) accepts WebSocket
+connections at `ws://127.0.0.1:8080/ws` on the same port as HTTP. Run
+`bash build.sh` and then `./server`. Try it in a browser console.
+
+```js
+const ws = new WebSocket("ws://127.0.0.1:8080/ws")
+ws.onmessage = event => console.log(event.data)
+ws.onopen = () => ws.send("Hello 🍇")
+```
+
+Define a handler in the application and register it in `main`.
+
+```mojo
+from mojelly.websocket import WebSocketMessage
+from mojelly.core.router_handlers import RouterHandlers
+
+
+def echo(var message: WebSocketMessage) -> WebSocketMessage:
+    return message^
+
+
+def main():
+    var router = RouterHandlers()
+    router.websocket("/ws", echo)
+```
+
+Each call receives a complete message and returns one reply. Use
+`message.is_text`, `message.text()` and `message.data` to read it. Construct
+a text reply with `WebSocketMessage("Hello")` or a binary reply with
+`WebSocketMessage(bytes^)` for a `List[UInt8]`. Handlers run on the libuv
+worker and should avoid blocking. Routes match exact paths, ignoring the query
+string. A regular HTTP GET can use the same path.
+
+Mojolt handles the opening handshake, fragmentation, UTF-8 validation,
+ping/pong and closing frames. `MOJELLY_MAX_BODY` limits the size of a complete
+message, including all fragments. Oversized incoming messages close with code
+`1009`. The usual header size and idle timeout settings also apply.
+
+The build uses [Mojolt 1.2.0](https://github.com/ersh04/mojolt/tree/a5d261d0d8960d8373c03535000f0041f851ca07).
+Set `MOJOLT_DIR` to point to a source checkout or place it in `./mojolt/`
+for an offline build with an installed Mojo environment. Otherwise the first
+build downloads the pinned archive with `curl`, verifies it with `sha256sum`
+and extracts it with `tar` under `build/`. Python 3 runs Mojolt's build
+script. To test the running protocol, stop any server on port 8080 and run
+`python3 tests/test_websocket_e2e.py`. The test starts its own server.
+
+## Licenses
+
+- [Mojelly](LICENSE) is distributed under MIT, © 2026 Limnetic.
+- [Mojolt](licenses/Mojolt-MIT.txt) is distributed under MIT, © 2026 ersh04.
+- Mojolt builds on [mojo-websockets](https://github.com/msaelices/mojo-websockets), [MIT](licenses/mojo-websockets-MIT.txt), © 2024 Manuel Saelices.
+- The multipart parser retains its [original MIT notice](src_c/multipart_parser.c).
+
 ## Logging 📝
 
 Per-request logging is off by default (it costs ~20% throughput). Enable it at startup:

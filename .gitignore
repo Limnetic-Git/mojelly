@@ -6,3 +6,4 @@ server
 __pycache__/
 *.pyc
 .mojo_cache/
+/mojolt/

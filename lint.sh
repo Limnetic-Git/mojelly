@@ -1,4 +1,9 @@
 #!/bin/bash
+# Mojelly — лицензия MIT, © 2026 Limnetic (LICENSE).
+# Mojolt — лицензия MIT, © 2026 ersh04 (licenses/Mojolt-MIT.txt).
+# mojo-websockets — лицензия MIT, © 2024 Manuel Saelices
+# (licenses/mojo-websockets-MIT.txt).
+
 set -e
 
 if [ -d "$HOME/.pixi/bin" ]; then
@@ -15,7 +20,9 @@ echo "🔍 Running Mojelly Linters & Code Checks"
 echo -e "==========================================${NC}\n"
 
 run_mojo() {
-    if command -v pixi &> /dev/null; then
+    if [[ -f /.flatpak-info && -x .pixi/envs/default/bin/mojo ]]; then
+        MODULAR_HOME="$PWD/.pixi/envs/default/share/max" PATH="$PWD/.pixi/envs/default/bin:$PATH" mojo "$@"
+    elif command -v pixi &> /dev/null; then
         pixi run mojo "$@"
     else
         mojo "$@"
@@ -39,7 +46,11 @@ fi
 
 # 2. C Syntax & Warnings as Errors
 echo -e "▶ Checking C source syntax and warnings..."
-if gcc -fsyntax-only -Wall -Wextra -Werror -pedantic src_c/bridge.c -I/usr/include -I/usr/include/llhttp -I/usr/local/include -I/usr/local/include/llhttp; then
+extra_includes=()
+if [[ -f /.flatpak-info && ! -f /usr/include/uv.h ]]; then
+    extra_includes=(-idirafter /run/host/usr/include)
+fi
+if gcc "${extra_includes[@]}" -fsyntax-only -Wall -Wextra -Werror -pedantic src_c/bridge.c -I/usr/include -I/usr/include/llhttp -I/usr/local/include -I/usr/local/include/llhttp; then
     echo -e "${GREEN}✔ src_c/bridge.c passes strict C checks${NC}\n"
 else
     echo -e "${RED}✘ src_c/bridge.c has compiler warnings or syntax errors${NC}\n"
@@ -48,7 +59,7 @@ fi
 
 # 3. Python Test Syntax Check
 echo -e "▶ Checking Python test suite syntax..."
-if python3 -m py_compile tests/test_e2e_server.py tests/test_limits_e2e.py tests/test_routing_e2e.py tests/test_protocol_e2e.py tests/e2e_common.py; then
+if python3 -m py_compile tests/test_e2e_server.py tests/test_limits_e2e.py tests/test_routing_e2e.py tests/test_protocol_e2e.py tests/test_websocket_e2e.py tests/e2e_common.py; then
     echo -e "${GREEN}✔ Python test syntax valid${NC}\n"
 else
     echo -e "${RED}✘ Python test syntax errors detected${NC}\n"

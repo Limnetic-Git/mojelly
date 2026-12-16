@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# Mojelly — лицензия MIT, © 2026 Limnetic (LICENSE).
+# Mojolt — лицензия MIT, © 2026 ersh04 (licenses/Mojolt-MIT.txt).
+# mojo-websockets — лицензия MIT, © 2024 Manuel Saelices
+# (licenses/mojo-websockets-MIT.txt).
+
 """E2E tests: HTTP/1.1 protocol behaviour (framing, keep-alive, pipelining,
 fragmentation, large bodies, concurrent clients)."""
 
