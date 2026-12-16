@@ -5,6 +5,10 @@ from std.os import mkdir
 from std.memory.alloc import alloc, dealloc, Layout
 
 comptime USE_MULTITHREAD: Bool = True
+comptime GENERATE_OPENAPI: Bool = True
+comptime SERVE_OPENAPI_DOCS: Bool = True
+comptime OPENAPI_TITLE: StaticString = "Mojelly API"
+comptime OPENAPI_VERSION: StaticString = "0.1.0"
 
 
 def read_user_file(path: String) -> Optional[String]:
@@ -735,6 +739,1550 @@ def find_dto_in_file(
     return ""
 
 
+# ============================================================
+# OPENAPI 3.1.0 GENERATOR (JSON + YAML + /docs)
+# ============================================================
+
+
+struct StructField(Copyable, Movable):
+    var name: String
+    var field_type: String
+    var required: Bool
+
+    def __init__(out self, name: String, field_type: String, required: Bool):
+        self.name = name.copy()
+        self.field_type = field_type.copy()
+        self.required = required
+
+
+struct StructDef(Copyable, Movable):
+    var name: String
+    var fields: List[StructField]
+
+    def __init__(out self, name: String, var fields: List[StructField]):
+        self.name = name.copy()
+        self.fields = fields^
+
+
+struct ResolvedStruct(Copyable, Movable):
+    var schema: StructDef
+    var source_file: String
+
+    def __init__(out self, var schema: StructDef, source_file: String):
+        self.schema = schema^
+        self.source_file = source_file.copy()
+
+
+struct OpenAPIResponse(Copyable, Movable):
+    var status: String
+    var schema_type: String
+    var description: String
+
+    def __init__(
+        out self, status: String, schema_type: String, description: String
+    ):
+        self.status = status.copy()
+        self.schema_type = schema_type.copy()
+        self.description = description.copy()
+
+
+struct HandlerDoc(Copyable, Movable):
+    var summary: String
+    var description: String
+    var tags: List[String]
+    var responses: List[OpenAPIResponse]
+    var deprecated: Bool
+
+    def __init__(out self):
+        self.summary = ""
+        self.description = ""
+        self.tags = List[String]()
+        self.responses = List[OpenAPIResponse]()
+        self.deprecated = False
+
+
+struct ParsedPath(Copyable, Movable):
+    var openapi_path: String
+    var params: List[String]
+
+    def __init__(out self, openapi_path: String, var params: List[String]):
+        self.openapi_path = openapi_path.copy()
+        self.params = params^
+
+
+struct OpenAPIRoute(Copyable, Movable):
+    var method: String
+    var raw_path: String
+    var openapi_path: String
+    var path_params: List[String]
+    var handler: String
+    var dto_type: String
+    var is_upload: Bool
+    var doc: HandlerDoc
+
+    def __init__(
+        out self,
+        method: String,
+        raw_path: String,
+        openapi_path: String,
+        var path_params: List[String],
+        handler: String,
+        dto_type: String,
+        is_upload: Bool,
+        var doc: HandlerDoc,
+    ):
+        self.method = method.copy()
+        self.raw_path = raw_path.copy()
+        self.openapi_path = openapi_path.copy()
+        self.path_params = path_params^
+        self.handler = handler.copy()
+        self.dto_type = dto_type.copy()
+        self.is_upload = is_upload
+        self.doc = doc^
+
+
+def _utf8_slice(s: String, start: Int, end: Int) -> String:
+    var bytes = s.as_bytes()
+    var n = len(bytes)
+    var a = start if start >= 0 else 0
+    var b = end if end <= n else n
+    if a >= b:
+        return ""
+    return String(StringSlice(unsafe_from_utf8=bytes[a:b]))
+
+
+def _trim_utf8(s: String) -> String:
+    var bytes = s.as_bytes()
+    var a = 0
+    var b = len(bytes)
+    while a < b and (
+        bytes[a] == 32 or bytes[a] == 9 or bytes[a] == 13 or bytes[a] == 10
+    ):
+        a += 1
+    while b > a and (
+        bytes[b - 1] == 32
+        or bytes[b - 1] == 9
+        or bytes[b - 1] == 13
+        or bytes[b - 1] == 10
+    ):
+        b -= 1
+    if a >= b:
+        return ""
+    return String(StringSlice(unsafe_from_utf8=bytes[a:b]))
+
+
+def _leading_indent(line: String) -> Int:
+    var bytes = line.as_bytes()
+    var indent = 0
+    for i in range(len(bytes)):
+        if bytes[i] == 32:
+            indent += 1
+        elif bytes[i] == 9:
+            indent += 4
+        else:
+            break
+    return indent
+
+
+def _repeat_spaces(count: Int) -> String:
+    var res = String()
+    for _ in range(count):
+        res += " "
+    return res^
+
+
+def _hex_nibble(v: Int) -> String:
+    if v < 10:
+        return chr(48 + v)
+    return chr(97 + v - 10)
+
+
+def _json_escape_utf8(s: String) -> String:
+    var bytes = s.as_bytes()
+    var n = len(bytes)
+    var res = String()
+    var chunk_start = 0
+
+    for i in range(n):
+        var b = bytes[i]
+        var esc = String()
+        if b == 34:  # '"'
+            esc = '\\"'
+        elif b == 92:  # '\'
+            esc = "\\\\"
+        elif b == 8:  # '\b'
+            esc = "\\b"
+        elif b == 12:  # '\f'
+            esc = "\\f"
+        elif b == 10:  # '\n'
+            esc = "\\n"
+        elif b == 13:  # '\r'
+            esc = "\\r"
+        elif b == 9:  # '\t'
+            esc = "\\t"
+        elif b < 32:
+            esc = "\\u00" + _hex_nibble(Int(b) // 16) + _hex_nibble(Int(b) % 16)
+
+        if esc != "":
+            if chunk_start < i:
+                res += String(
+                    StringSlice(unsafe_from_utf8=bytes[chunk_start:i])
+                )
+            res += esc
+            chunk_start = i + 1
+
+    if chunk_start < n:
+        res += String(StringSlice(unsafe_from_utf8=bytes[chunk_start:n]))
+    return res^
+
+
+def _json_str(s: String) -> String:
+    return '"' + _json_escape_utf8(s) + '"'
+
+
+def _yaml_needs_quotes(s: String) -> Bool:
+    var bytes = s.as_bytes()
+    var n = len(bytes)
+    if n == 0:
+        return True
+    if bytes[0] == 32 or bytes[n - 1] == 32:
+        return True
+    var first = bytes[0]
+    if (
+        (first >= 48 and first <= 57)
+        or first == 45
+        or first == 43
+        or first == 46
+        or first == 126
+    ):
+        return True
+
+    var lower = s.lower()
+    if (
+        lower == "true"
+        or lower == "false"
+        or lower == "null"
+        or lower == "yes"
+        or lower == "no"
+        or lower == "on"
+        or lower == "off"
+    ):
+        return True
+
+    for i in range(n):
+        var b = bytes[i]
+        if (
+            b < 32
+            or b == 58  # :
+            or b == 35  # #
+            or b == 123  # {
+            or b == 125  # }
+            or b == 91  # [
+            or b == 93  # ]
+            or b == 44  # ,
+            or b == 38  # &
+            or b == 42  # *
+            or b == 63  # ?
+            or b == 124  # |
+            or b == 60  # <
+            or b == 62  # >
+            or b == 61  # =
+            or b == 33  # !
+            or b == 37  # %
+            or b == 64  # @
+            or b == 96  # `
+            or b == 34  # "
+            or b == 39  # '
+            or b == 92  # \
+        ):
+            return True
+    return False
+
+
+def _yaml_scalar(s: String) -> String:
+    if _yaml_needs_quotes(s):
+        return '"' + _json_escape_utf8(s) + '"'
+    return s.copy()
+
+
+def _split_whitespace(s: String) -> List[String]:
+    var result = List[String]()
+    var bytes = s.as_bytes()
+    var n = len(bytes)
+    var i = 0
+    while i < n:
+        while i < n and (bytes[i] == 32 or bytes[i] == 9):
+            i += 1
+        var start = i
+        while i < n and bytes[i] != 32 and bytes[i] != 9:
+            i += 1
+        if start < i:
+            result.append(String(StringSlice(unsafe_from_utf8=bytes[start:i])))
+    return result^
+
+
+def _default_status_description(status: String) -> String:
+    if status == "200":
+        return "Successful Response"
+    if status == "201":
+        return "Created"
+    if status == "202":
+        return "Accepted"
+    if status == "204":
+        return "No Content"
+    if status == "400":
+        return "Bad Request"
+    if status == "401":
+        return "Unauthorized"
+    if status == "403":
+        return "Forbidden"
+    if status == "404":
+        return "Not Found"
+    if status == "409":
+        return "Conflict"
+    if status == "422":
+        return "Validation Error"
+    if status == "500":
+        return "Internal Server Error"
+    return "Response"
+
+
+def _parse_openapi_path(raw_path: String) -> ParsedPath:
+    var bytes = raw_path.as_bytes()
+    var n = len(bytes)
+    var out_path = String()
+    var params = List[String]()
+    var i = 0
+
+    while i < n:
+        if bytes[i] == 47:  # '/'
+            out_path += "/"
+            i += 1
+            continue
+        var start = i
+        while i < n and bytes[i] != 47:
+            i += 1
+        var seg = String(StringSlice(unsafe_from_utf8=bytes[start:i]))
+        var seg_bytes = seg.as_bytes()
+        if len(seg_bytes) > 0 and (seg_bytes[0] == 58 or seg_bytes[0] == 42):
+            var pname = _utf8_slice(seg, 1, len(seg_bytes))
+            if pname == "":
+                pname = "wildcard"
+            out_path += "{" + pname + "}"
+            params.append(pname)
+        else:
+            out_path += seg
+
+    if out_path == "":
+        out_path = "/"
+    return ParsedPath(out_path, params^)
+
+
+def _extract_generic_inner(
+    type_str: String, prefix: String
+) -> Optional[String]:
+    var t = _trim_utf8(type_str)
+    var bytes = t.as_bytes()
+    var plen = len(prefix.as_bytes())
+    if (
+        t.startswith(prefix)
+        and len(bytes) > plen
+        and bytes[len(bytes) - 1] == 93
+    ):
+        return Optional[String](
+            _trim_utf8(_utf8_slice(t, plen, len(bytes) - 1))
+        )
+    return None
+
+
+def _is_optional_type(type_str: String) -> Bool:
+    return _extract_generic_inner(type_str, "Optional[") is not None
+
+
+def _clean_custom_type_name(type_str: String) -> String:
+    var t = _trim_utf8(type_str)
+    var gen = t.find("[")
+    if gen != -1:
+        t = _trim_utf8(_utf8_slice(t, 0, gen))
+    var dot = t.rfind(".")
+    if dot != -1:
+        t = _trim_utf8(_utf8_slice(t, dot + 1, len(t.as_bytes())))
+    return t^
+
+
+def _is_primitive_mojo_type(type_str: String) -> Bool:
+    var t = _trim_utf8(type_str)
+    return (
+        t == "String"
+        or t == "StaticString"
+        or t == "StringSlice"
+        or t == "Int"
+        or t == "Int64"
+        or t == "UInt64"
+        or t == "Int32"
+        or t == "UInt32"
+        or t == "Int16"
+        or t == "UInt16"
+        or t == "Int8"
+        or t == "UInt8"
+        or t == "Float64"
+        or t == "Float32"
+        or t == "Float16"
+        or t == "Bool"
+    )
+
+
+def _list_contains(items: List[String], target: String) -> Bool:
+    for i in range(len(items)):
+        if items[i] == target:
+            return True
+    return False
+
+
+def _collect_referenced_structs(
+    type_str: String, mut out_names: List[String]
+) raises:
+    var t = _trim_utf8(type_str)
+    if t == "" or _is_primitive_mojo_type(t):
+        return
+
+    var opt_inner = _extract_generic_inner(t, "Optional[")
+    if opt_inner:
+        _collect_referenced_structs(opt_inner.value(), out_names)
+        return
+
+    var list_inner = _extract_generic_inner(t, "List[")
+    if list_inner:
+        _collect_referenced_structs(list_inner.value(), out_names)
+        return
+
+    var dict_inner = _extract_generic_inner(t, "Dict[")
+    if dict_inner:
+        var args = split_top_level_arguments(dict_inner.value())
+        if len(args) >= 2:
+            _collect_referenced_structs(args[1], out_names)
+        return
+
+    var clean = _clean_custom_type_name(t)
+    if (
+        clean != ""
+        and not _is_primitive_mojo_type(clean)
+        and not _list_contains(out_names, clean)
+    ):
+        out_names.append(clean)
+
+
+def _mojo_type_to_json_schema(type_str: String) raises -> String:
+    var t = _trim_utf8(type_str)
+
+    if t == "String" or t == "StaticString" or t == "StringSlice":
+        return '{"type": "string"}'
+    if t == "Int" or t == "Int64" or t == "UInt64":
+        return '{"type": "integer", "format": "int64"}'
+    if (
+        t == "Int32"
+        or t == "UInt32"
+        or t == "Int16"
+        or t == "UInt16"
+        or t == "Int8"
+        or t == "UInt8"
+    ):
+        return '{"type": "integer", "format": "int32"}'
+    if t == "Float64" or t == "Float32" or t == "Float16":
+        return '{"type": "number"}'
+    if t == "Bool":
+        return '{"type": "boolean"}'
+
+    var opt_inner = _extract_generic_inner(t, "Optional[")
+    if opt_inner:
+        return (
+            '{"anyOf": ['
+            + _mojo_type_to_json_schema(opt_inner.value())
+            + ', {"type": "null"}]}'
+        )
+
+    var list_inner = _extract_generic_inner(t, "List[")
+    if list_inner:
+        return (
+            '{"type": "array", "items": '
+            + _mojo_type_to_json_schema(list_inner.value())
+            + "}"
+        )
+
+    var dict_inner = _extract_generic_inner(t, "Dict[")
+    if dict_inner:
+        var args = split_top_level_arguments(dict_inner.value())
+        if len(args) >= 2:
+            return (
+                '{"type": "object", "additionalProperties": '
+                + _mojo_type_to_json_schema(args[1])
+                + "}"
+            )
+        return '{"type": "object"}'
+
+    var clean = _clean_custom_type_name(t)
+    if clean == "":
+        return '{"type": "string"}'
+    return '{"$ref": "#/components/schemas/' + _json_escape_utf8(clean) + '"}'
+
+
+def _mojo_type_to_yaml_schema(type_str: String, indent: Int) raises -> String:
+    var t = _trim_utf8(type_str)
+    var pad = _repeat_spaces(indent)
+
+    if t == "String" or t == "StaticString" or t == "StringSlice":
+        return pad + "type: string\n"
+    if t == "Int" or t == "Int64" or t == "UInt64":
+        return pad + "type: integer\n" + pad + "format: int64\n"
+    if (
+        t == "Int32"
+        or t == "UInt32"
+        or t == "Int16"
+        or t == "UInt16"
+        or t == "Int8"
+        or t == "UInt8"
+    ):
+        return pad + "type: integer\n" + pad + "format: int32\n"
+    if t == "Float64" or t == "Float32" or t == "Float16":
+        return pad + "type: number\n"
+    if t == "Bool":
+        return pad + "type: boolean\n"
+
+    var opt_inner = _extract_generic_inner(t, "Optional[")
+    if opt_inner:
+        var out = pad + "anyOf:\n"
+        out += pad + "  -\n"
+        out += _mojo_type_to_yaml_schema(opt_inner.value(), indent + 4)
+        out += pad + "  -\n"
+        out += pad + '    type: "null"\n'
+        return out^
+
+    var list_inner = _extract_generic_inner(t, "List[")
+    if list_inner:
+        var out = pad + "type: array\n"
+        out += pad + "items:\n"
+        out += _mojo_type_to_yaml_schema(list_inner.value(), indent + 2)
+        return out^
+
+    var dict_inner = _extract_generic_inner(t, "Dict[")
+    if dict_inner:
+        var args = split_top_level_arguments(dict_inner.value())
+        if len(args) >= 2:
+            var out = pad + "type: object\n"
+            out += pad + "additionalProperties:\n"
+            out += _mojo_type_to_yaml_schema(args[1], indent + 2)
+            return out^
+        return pad + "type: object\n"
+
+    var clean = _clean_custom_type_name(t)
+    if clean == "":
+        return pad + "type: string\n"
+    return (
+        pad + '$ref: "#/components/schemas/' + _json_escape_utf8(clean) + '"\n'
+    )
+
+
+def _strip_source_comment_utf8(line: String) -> String:
+    var bytes = line.as_bytes()
+    var quotes = quote_markers()
+    var quote_state = SourceQuoteState()
+
+    for i in range(len(bytes)):
+        var b = bytes[i]
+        if quote_state.consume(b):
+            continue
+        var opening_quote = quotes.get(b, 0)
+        if opening_quote != 0:
+            quote_state.quote = opening_quote
+        elif b == 35:
+            return _utf8_slice(line, 0, i)
+    return line.copy()
+
+
+def extract_structs_from_code(code: String) -> Dict[String, StructDef]:
+    var structs = Dict[String, StructDef]()
+    var lines = List[String]()
+    for span in code.split("\n"):
+        lines.append(String(span))
+
+    var n = len(lines)
+    var i = 0
+    while i < n:
+        var raw = lines[i]
+        var no_comment = _strip_source_comment_utf8(raw)
+        var trimmed = _trim_utf8(no_comment)
+
+        if not trimmed.startswith("struct "):
+            i += 1
+            continue
+
+        var struct_indent = _leading_indent(raw)
+        var header = trimmed
+        var balance = parenthesis_balance(trimmed)
+        while balance > 0 and i + 1 < n:
+            i += 1
+            var next_part = _trim_utf8(_strip_source_comment_utf8(lines[i]))
+            header += " " + next_part
+            balance += parenthesis_balance(next_part)
+
+        var header_bytes = header.as_bytes()
+        var name_end = len(header_bytes)
+        var p1 = header.find("(")
+        var p2 = header.find("[")
+        var p3 = header.find(":")
+        if p1 != -1 and p1 < name_end:
+            name_end = p1
+        if p2 != -1 and p2 < name_end:
+            name_end = p2
+        if p3 != -1 and p3 < name_end:
+            name_end = p3
+
+        var struct_name = _trim_utf8(_utf8_slice(header, 7, name_end))
+        var fields = List[StructField]()
+        var member_indent = -1
+        var in_docstring = False
+
+        i += 1
+        while i < n:
+            var line = lines[i]
+            var line_trim = _trim_utf8(line)
+            if line_trim == "" or line_trim.startswith("#"):
+                i += 1
+                continue
+
+            var indent = _leading_indent(line)
+            if indent <= struct_indent and not in_docstring:
+                break
+
+            if in_docstring:
+                if '"""' in line_trim:
+                    in_docstring = False
+                i += 1
+                continue
+
+            if line_trim.startswith('"""'):
+                var rest = _utf8_slice(line_trim, 3, len(line_trim.as_bytes()))
+                if '"""' not in rest:
+                    in_docstring = True
+                i += 1
+                continue
+
+            if member_indent == -1:
+                member_indent = indent
+
+            if indent == member_indent:
+                var field_line = _trim_utf8(_strip_source_comment_utf8(line))
+                if field_line.startswith("var "):
+                    var body = _trim_utf8(
+                        _utf8_slice(field_line, 4, len(field_line.as_bytes()))
+                    )
+                    var colon = find_top_level_byte(body, 58)
+                    if colon != -1:
+                        var fname = _trim_utf8(_utf8_slice(body, 0, colon))
+                        var after = _utf8_slice(
+                            body, colon + 1, len(body.as_bytes())
+                        )
+                        var eq = find_top_level_byte(after, 61)
+                        var has_default = eq != -1
+                        var ftype = _trim_utf8(
+                            _utf8_slice(after, 0, eq) if has_default else after
+                        )
+                        if fname != "" and ftype != "":
+                            var is_req = (
+                                not has_default
+                            ) and not _is_optional_type(ftype)
+                            fields.append(StructField(fname, ftype, is_req))
+
+            i += 1
+
+        if struct_name != "":
+            structs[struct_name] = StructDef(struct_name, fields^)
+
+    return structs^
+
+
+def find_struct_in_file(
+    mut ctx: ResolveContext,
+    file_path: String,
+    struct_name: String,
+) raises -> Optional[ResolvedStruct]:
+    if ctx.visited.get(file_path, False):
+        return None
+    ctx.visited[file_path] = True
+
+    var code_opt = ctx.read_cached(file_path)
+    if code_opt is None:
+        return None
+    var code = code_opt.value()
+
+    var local_structs = extract_structs_from_code(code)
+    var found_local = local_structs.get(struct_name)
+    if found_local:
+        return Optional[ResolvedStruct](
+            ResolvedStruct(found_local.value().copy(), file_path)
+        )
+
+    var base_dir = ""
+    var slash_pos = file_path.rfind("/")
+    if slash_pos != -1:
+        base_dir = _utf8_slice(file_path, 0, slash_pos + 1)
+
+    var imports = parse_imports(code)
+    for imp_idx in range(len(imports)):
+        ref imp = imports[imp_idx]
+        var matching_orig = ""
+        for i in range(len(imp.symbols)):
+            if imp.aliases[i] == struct_name or imp.symbols[i] == struct_name:
+                matching_orig = imp.symbols[i]
+                break
+            if imp.symbols[i] == "*":
+                matching_orig = struct_name
+                break
+
+        if matching_orig == "":
+            continue
+
+        var imported_path_opt = resolve_import_path(imp, base_dir)
+        if imported_path_opt is None:
+            continue
+
+        var res = find_struct_in_file(
+            ctx, imported_path_opt.value(), matching_orig
+        )
+        if res:
+            return res^
+
+    return None
+
+
+def _parse_response_directive(raw: String) -> Optional[OpenAPIResponse]:
+    var text = _trim_utf8(raw)
+    if text == "":
+        return None
+
+    var description = String()
+    var head = text
+    var first_quote = text.find('"')
+    if first_quote != -1:
+        var last_quote = text.rfind('"')
+        if last_quote > first_quote:
+            description = _utf8_slice(text, first_quote + 1, last_quote)
+            head = _trim_utf8(_utf8_slice(text, 0, first_quote))
+
+    var tokens = _split_whitespace(head)
+    if len(tokens) == 0:
+        return None
+
+    var status = tokens[0]
+    var schema_type = String()
+    if len(tokens) >= 2:
+        schema_type = tokens[1]
+
+    if description == "":
+        description = _default_status_description(status)
+
+    return Optional[OpenAPIResponse](
+        OpenAPIResponse(status, schema_type, description)
+    )
+
+
+def extract_handler_docs(code: String) -> Dict[String, HandlerDoc]:
+    var docs = Dict[String, HandlerDoc]()
+    var lines = List[String]()
+    for span in code.split("\n"):
+        lines.append(String(span))
+
+    var n = len(lines)
+    var pending_comments = List[String]()
+    var i = 0
+
+    while i < n:
+        var raw = lines[i]
+        var trimmed = _trim_utf8(raw)
+
+        if trimmed == "":
+            pending_comments = List[String]()
+            i += 1
+            continue
+
+        if trimmed.startswith("#"):
+            pending_comments.append(trimmed)
+            i += 1
+            continue
+
+        if trimmed.startswith("@"):
+            i += 1
+            continue
+
+        var no_comment = _trim_utf8(_strip_source_comment_utf8(raw))
+        if not no_comment.startswith("def "):
+            pending_comments = List[String]()
+            i += 1
+            continue
+
+        var def_indent = _leading_indent(raw)
+        var signature = no_comment
+        var balance = parenthesis_balance(no_comment)
+        while ("(" not in signature or balance > 0) and i + 1 < n:
+            i += 1
+            var next_part = _trim_utf8(_strip_source_comment_utf8(lines[i]))
+            signature += " " + next_part
+            balance += parenthesis_balance(next_part)
+
+        var open_paren = signature.find("(")
+        var handler_name = String()
+        if open_paren > 4:
+            handler_name = _trim_utf8(_utf8_slice(signature, 4, open_paren))
+            var gen = handler_name.find("[")
+            if gen != -1:
+                handler_name = _trim_utf8(_utf8_slice(handler_name, 0, gen))
+
+        var doc = HandlerDoc()
+        for c_idx in range(len(pending_comments)):
+            var c_line = _trim_utf8(
+                _utf8_slice(
+                    pending_comments[c_idx],
+                    1,
+                    len(pending_comments[c_idx].as_bytes()),
+                )
+            )
+            if c_line.startswith("@tag "):
+                var tag = _trim_utf8(
+                    _utf8_slice(c_line, 5, len(c_line.as_bytes()))
+                )
+                if tag != "" and not _list_contains(doc.tags, tag):
+                    doc.tags.append(tag)
+            elif c_line.startswith("@summary "):
+                doc.summary = _trim_utf8(
+                    _utf8_slice(c_line, 9, len(c_line.as_bytes()))
+                )
+            elif c_line.startswith("@description "):
+                var d = _trim_utf8(
+                    _utf8_slice(c_line, 13, len(c_line.as_bytes()))
+                )
+                if doc.description == "":
+                    doc.description = d
+                else:
+                    doc.description += "\n" + d
+            elif c_line == "@deprecated":
+                doc.deprecated = True
+            elif c_line.startswith("@response "):
+                var resp_opt = _parse_response_directive(
+                    _utf8_slice(c_line, 10, len(c_line.as_bytes()))
+                )
+                if resp_opt:
+                    doc.responses.append(resp_opt.take())
+
+        pending_comments = List[String]()
+
+        var j = i + 1
+        while j < n and _trim_utf8(lines[j]) == "":
+            j += 1
+        if j < n and _leading_indent(lines[j]) > def_indent:
+            var first_body = _trim_utf8(lines[j])
+            if first_body.startswith('"""'):
+                var doc_lines = List[String]()
+                var after_open = _utf8_slice(
+                    first_body, 3, len(first_body.as_bytes())
+                )
+                var close_same = after_open.find('"""')
+                if close_same != -1:
+                    var one_line = _trim_utf8(
+                        _utf8_slice(after_open, 0, close_same)
+                    )
+                    if one_line != "":
+                        doc_lines.append(one_line)
+                else:
+                    var first_clean = _trim_utf8(after_open)
+                    if first_clean != "":
+                        doc_lines.append(first_clean)
+                    j += 1
+                    while j < n:
+                        var dl = _trim_utf8(lines[j])
+                        var close_pos = dl.find('"""')
+                        if close_pos != -1:
+                            var tail = _trim_utf8(_utf8_slice(dl, 0, close_pos))
+                            if tail != "":
+                                doc_lines.append(tail)
+                            break
+                        doc_lines.append(dl)
+                        j += 1
+
+                if len(doc_lines) > 0:
+                    if doc.summary == "":
+                        doc.summary = doc_lines[0]
+                    if len(doc_lines) > 1:
+                        var extra_desc = String()
+                        for k in range(1, len(doc_lines)):
+                            if doc_lines[k] == "" and extra_desc == "":
+                                continue
+                            if extra_desc != "":
+                                extra_desc += "\n"
+                            extra_desc += doc_lines[k]
+                        var cleaned_desc = _trim_utf8(extra_desc)
+                        if cleaned_desc != "":
+                            if doc.description == "":
+                                doc.description = cleaned_desc
+                            else:
+                                doc.description += "\n" + cleaned_desc
+
+        if handler_name != "":
+            docs[handler_name] = doc^
+
+        i += 1
+
+    return docs^
+
+
+def find_handler_doc_in_file(
+    mut ctx: ResolveContext,
+    file_path: String,
+    handler: String,
+) raises -> Optional[HandlerDoc]:
+    if ctx.visited.get(file_path, False):
+        return None
+    ctx.visited[file_path] = True
+
+    var code_opt = ctx.read_cached(file_path)
+    if code_opt is None:
+        return None
+    var code = code_opt.value()
+
+    var local_docs = extract_handler_docs(code)
+    var found = local_docs.get(handler)
+    if found:
+        return Optional[HandlerDoc](found.value().copy())
+
+    var base_dir = ""
+    var slash_pos = file_path.rfind("/")
+    if slash_pos != -1:
+        base_dir = _utf8_slice(file_path, 0, slash_pos + 1)
+
+    var imports = parse_imports(code)
+    for imp_idx in range(len(imports)):
+        ref imp = imports[imp_idx]
+        var matching_orig = ""
+        for i in range(len(imp.symbols)):
+            if imp.aliases[i] == handler or imp.symbols[i] == handler:
+                matching_orig = imp.symbols[i]
+                break
+            if imp.symbols[i] == "*":
+                matching_orig = handler
+                break
+
+        if matching_orig == "":
+            continue
+
+        var imported_path_opt = resolve_import_path(imp, base_dir)
+        if imported_path_opt is None:
+            continue
+
+        var res = find_handler_doc_in_file(
+            ctx, imported_path_opt.value(), matching_orig
+        )
+        if res:
+            return res^
+
+    return None
+
+
+def _resolve_schemas_recursive(
+    mut ctx: ResolveContext,
+    start_file: String,
+    type_str: String,
+    mut schemas: Dict[String, StructDef],
+    mut schema_order: List[String],
+    mut tried: Dict[String, Bool],
+) raises:
+    var refs = List[String]()
+    _collect_referenced_structs(type_str, refs)
+
+    for i in range(len(refs)):
+        var sname = refs[i]
+        if tried.get(sname, False):
+            continue
+        tried[sname] = True
+
+        ctx.visited = Dict[String, Bool]()
+        var resolved_opt = find_struct_in_file(ctx, start_file, sname)
+        if not resolved_opt:
+            continue
+
+        var resolved = resolved_opt.take()
+        var struct_def = resolved.schema.copy()
+        var src_file = resolved.source_file
+        schemas[sname] = struct_def.copy()
+        schema_order.append(sname)
+
+        for f_idx in range(len(struct_def.fields)):
+            _resolve_schemas_recursive(
+                ctx,
+                src_file,
+                struct_def.fields[f_idx].field_type,
+                schemas,
+                schema_order,
+                tried,
+            )
+
+
+def _has_response_status(
+    responses: List[OpenAPIResponse], status: String
+) -> Bool:
+    for i in range(len(responses)):
+        if responses[i].status == status:
+            return True
+    return False
+
+
+def emit_openapi_json(
+    openapi_routes: List[OpenAPIRoute],
+    schemas: Dict[String, StructDef],
+    schema_order: List[String],
+) raises -> String:
+    var out = String("{\n")
+    out += '  "openapi": "3.1.0",\n'
+    out += '  "info": {\n'
+    out += '    "title": ' + _json_str(String(OPENAPI_TITLE)) + ",\n"
+    out += '    "version": ' + _json_str(String(OPENAPI_VERSION)) + "\n"
+    out += "  },\n"
+    out += '  "paths": {'
+
+    var unique_paths = List[String]()
+    for i in range(len(openapi_routes)):
+        var p = openapi_routes[i].openapi_path
+        if not _list_contains(unique_paths, p):
+            unique_paths.append(p)
+
+    if len(unique_paths) > 0:
+        out += "\n"
+
+    for p_idx in range(len(unique_paths)):
+        var target_path = unique_paths[p_idx]
+        if p_idx > 0:
+            out += ",\n"
+        out += "    " + _json_str(target_path) + ": {\n"
+
+        var first_method = True
+        for r_idx in range(len(openapi_routes)):
+            ref route = openapi_routes[r_idx]
+            if route.openapi_path != target_path:
+                continue
+
+            if not first_method:
+                out += ",\n"
+            first_method = False
+
+            out += "      " + _json_str(route.method.lower()) + ": {\n"
+            out += '        "operationId": ' + _json_str(route.handler)
+
+            if route.doc.summary != "":
+                out += ',\n        "summary": ' + _json_str(route.doc.summary)
+            if route.doc.description != "":
+                out += ',\n        "description": ' + _json_str(
+                    route.doc.description
+                )
+            if len(route.doc.tags) > 0:
+                out += ',\n        "tags": ['
+                for t_idx in range(len(route.doc.tags)):
+                    if t_idx > 0:
+                        out += ", "
+                    out += _json_str(route.doc.tags[t_idx])
+                out += "]"
+            if route.doc.deprecated:
+                out += ',\n        "deprecated": true'
+
+            var has_query_dto = route.method == "GET" and route.dto_type != ""
+            var query_fields = List[StructField]()
+            if has_query_dto:
+                var dto_clean = _clean_custom_type_name(route.dto_type)
+                var dto_opt = schemas.get(dto_clean)
+                if dto_opt:
+                    query_fields = dto_opt.value().fields.copy()
+
+            if len(route.path_params) > 0 or len(query_fields) > 0:
+                out += ',\n        "parameters": [\n'
+                var first_param = True
+                for pp_idx in range(len(route.path_params)):
+                    if not first_param:
+                        out += ",\n"
+                    first_param = False
+                    out += "          {\n"
+                    out += (
+                        '            "name": '
+                        + _json_str(route.path_params[pp_idx])
+                        + ",\n"
+                    )
+                    out += '            "in": "path",\n'
+                    out += '            "required": true,\n'
+                    out += '            "schema": {"type": "string"}\n'
+                    out += "          }"
+
+                for qf_idx in range(len(query_fields)):
+                    ref qf = query_fields[qf_idx]
+                    if not first_param:
+                        out += ",\n"
+                    first_param = False
+                    out += "          {\n"
+                    out += '            "name": ' + _json_str(qf.name) + ",\n"
+                    out += '            "in": "query",\n'
+                    out += (
+                        '            "required": '
+                        + ("true" if qf.required else "false")
+                        + ",\n"
+                    )
+                    out += (
+                        '            "schema": '
+                        + _mojo_type_to_json_schema(qf.field_type)
+                        + "\n"
+                    )
+                    out += "          }"
+                out += "\n        ]"
+
+            if route.is_upload:
+                out += ',\n        "requestBody": {\n'
+                out += '          "required": true,\n'
+                out += '          "content": {\n'
+                out += '            "multipart/form-data": {\n'
+                out += '              "schema": {\n'
+                out += '                "type": "object",\n'
+                out += '                "properties": {\n'
+                out += (
+                    '                  "file": {"type": "string", "format":'
+                    ' "binary"}\n'
+                )
+                out += "                }\n"
+                out += "              }\n"
+                out += "            }\n"
+                out += "          }\n"
+                out += "        }"
+            elif route.method != "GET" and route.dto_type != "":
+                out += ',\n        "requestBody": {\n'
+                out += '          "required": true,\n'
+                out += '          "content": {\n'
+                out += '            "application/json": {\n'
+                out += (
+                    '              "schema": '
+                    + _mojo_type_to_json_schema(route.dto_type)
+                    + "\n"
+                )
+                out += "            }\n"
+                out += "          }\n"
+                out += "        }"
+
+            out += ',\n        "responses": {\n'
+            if len(route.doc.responses) == 0:
+                out += '          "200": {\n'
+                out += '            "description": "Successful Response"\n'
+                out += "          }"
+            else:
+                for resp_idx in range(len(route.doc.responses)):
+                    ref r = route.doc.responses[resp_idx]
+                    if resp_idx > 0:
+                        out += ",\n"
+                    out += "          " + _json_str(r.status) + ": {\n"
+                    if r.schema_type != "":
+                        out += ',\n            "content": {\n'
+                        out += '              "application/json": {\n'
+                        out += (
+                            '                "schema": '
+                            + _mojo_type_to_json_schema(r.schema_type)
+                            + "\n"
+                        )
+                        out += "              }\n"
+                        out += "            }\n"
+                    else:
+                        out += "\n"
+                    out += "          }"
+
+            if route.dto_type != "" and not _has_response_status(
+                route.doc.responses, "400"
+            ):
+                out += ',\n          "400": {\n'
+                out += (
+                    '            "description": '
+                    + _json_str(
+                        "Invalid query parameters" if route.method
+                        == "GET" else "Invalid JSON body"
+                    )
+                    + "\n"
+                )
+                out += "          }"
+
+            out += "\n        }\n"
+            out += "      }"
+
+        out += "\n    }"
+
+    if len(unique_paths) > 0:
+        out += "\n  }"
+    else:
+        out += "}"
+
+    if len(schema_order) > 0:
+        out += ',\n  "components": {\n'
+        out += '    "schemas": {\n'
+        for s_idx in range(len(schema_order)):
+            var sname = schema_order[s_idx]
+            var sopt = schemas.get(sname)
+            if not sopt:
+                continue
+            ref sdef = sopt.value()
+            if s_idx > 0:
+                out += ",\n"
+            out += "      " + _json_str(sname) + ": {\n"
+            out += '        "type": "object",\n'
+            out += '        "properties": {'
+            if len(sdef.fields) > 0:
+                out += "\n"
+            var req_fields = List[String]()
+            for f_idx in range(len(sdef.fields)):
+                ref f = sdef.fields[f_idx]
+                if f_idx > 0:
+                    out += ",\n"
+                out += (
+                    "          "
+                    + _json_str(f.name)
+                    + ": "
+                    + _mojo_type_to_json_schema(f.field_type)
+                )
+                if f.required:
+                    req_fields.append(f.name)
+            if len(sdef.fields) > 0:
+                out += "\n        }"
+            else:
+                out += "}"
+            if len(req_fields) > 0:
+                out += ',\n        "required": ['
+                for rq_idx in range(len(req_fields)):
+                    if rq_idx > 0:
+                        out += ", "
+                    out += _json_str(req_fields[rq_idx])
+                out += "]"
+            out += "\n      }"
+        out += "\n    }\n"
+        out += "  }\n"
+    else:
+        out += "\n"
+
+    out += "}\n"
+    return out^
+
+
+def emit_openapi_yaml(
+    openapi_routes: List[OpenAPIRoute],
+    schemas: Dict[String, StructDef],
+    schema_order: List[String],
+) raises -> String:
+    var out = String('openapi: "3.1.0"\n')
+    out += "info:\n"
+    out += "  title: " + _yaml_scalar(String(OPENAPI_TITLE)) + "\n"
+    out += "  version: " + _yaml_scalar(String(OPENAPI_VERSION)) + "\n"
+
+    var unique_paths = List[String]()
+    for i in range(len(openapi_routes)):
+        var p = openapi_routes[i].openapi_path
+        if not _list_contains(unique_paths, p):
+            unique_paths.append(p)
+
+    if len(unique_paths) == 0:
+        out += "paths: {}\n"
+    else:
+        out += "paths:\n"
+
+    for p_idx in range(len(unique_paths)):
+        var target_path = unique_paths[p_idx]
+        out += "  " + _yaml_scalar(target_path) + ":\n"
+
+        for r_idx in range(len(openapi_routes)):
+            ref route = openapi_routes[r_idx]
+            if route.openapi_path != target_path:
+                continue
+
+            out += "    " + route.method.lower() + ":\n"
+            out += "      operationId: " + _yaml_scalar(route.handler) + "\n"
+
+            if route.doc.summary != "":
+                out += (
+                    "      summary: " + _yaml_scalar(route.doc.summary) + "\n"
+                )
+            if route.doc.description != "":
+                out += (
+                    "      description: "
+                    + _yaml_scalar(route.doc.description)
+                    + "\n"
+                )
+            if len(route.doc.tags) > 0:
+                out += "      tags:\n"
+                for t_idx in range(len(route.doc.tags)):
+                    out += (
+                        "        - "
+                        + _yaml_scalar(route.doc.tags[t_idx])
+                        + "\n"
+                    )
+            if route.doc.deprecated:
+                out += "      deprecated: true\n"
+
+            var query_fields = List[StructField]()
+            if route.method == "GET" and route.dto_type != "":
+                var dto_clean = _clean_custom_type_name(route.dto_type)
+                var dto_opt = schemas.get(dto_clean)
+                if dto_opt:
+                    query_fields = dto_opt.value().fields.copy()
+
+            if len(route.path_params) > 0 or len(query_fields) > 0:
+                out += "      parameters:\n"
+                for pp_idx in range(len(route.path_params)):
+                    out += (
+                        "        - name: "
+                        + _yaml_scalar(route.path_params[pp_idx])
+                        + "\n"
+                    )
+                    out += "          in: path\n"
+                    out += "          required: true\n"
+                    out += "          schema:\n"
+                    out += "            type: string\n"
+
+                for qf_idx in range(len(query_fields)):
+                    ref qf = query_fields[qf_idx]
+                    out += "        - name: " + _yaml_scalar(qf.name) + "\n"
+                    out += "          in: query\n"
+                    out += (
+                        "          required: "
+                        + ("true" if qf.required else "false")
+                        + "\n"
+                    )
+                    out += "          schema:\n"
+                    out += _mojo_type_to_yaml_schema(qf.field_type, 12)
+
+            if route.is_upload:
+                out += "      requestBody:\n"
+                out += "        required: true\n"
+                out += "        content:\n"
+                out += "          multipart/form-data:\n"
+                out += "            schema:\n"
+                out += "              type: object\n"
+                out += "              properties:\n"
+                out += "                file:\n"
+                out += "                  type: string\n"
+                out += "                  format: binary\n"
+            elif route.method != "GET" and route.dto_type != "":
+                out += "      requestBody:\n"
+                out += "        required: true\n"
+                out += "        content:\n"
+                out += "          application/json:\n"
+                out += "            schema:\n"
+                out += _mojo_type_to_yaml_schema(route.dto_type, 14)
+
+            out += "      responses:\n"
+            if len(route.doc.responses) == 0:
+                out += '        "200":\n'
+                out += "          description: Successful Response\n"
+            else:
+                for resp_idx in range(len(route.doc.responses)):
+                    ref r = route.doc.responses[resp_idx]
+                    out += "        " + _json_str(r.status) + ":\n"
+                    out += (
+                        "          description: "
+                        + _yaml_scalar(r.description)
+                        + "\n"
+                    )
+                    if r.schema_type != "":
+                        out += "          content:\n"
+                        out += "            application/json:\n"
+                        out += "              schema:\n"
+                        out += _mojo_type_to_yaml_schema(r.schema_type, 16)
+
+            if route.dto_type != "" and not _has_response_status(
+                route.doc.responses, "400"
+            ):
+                out += '        "400":\n'
+                out += (
+                    "          description: "
+                    + _yaml_scalar(
+                        "Invalid query parameters" if route.method
+                        == "GET" else "Invalid JSON body"
+                    )
+                    + "\n"
+                )
+
+    if len(schema_order) > 0:
+        out += "components:\n"
+        out += "  schemas:\n"
+        for s_idx in range(len(schema_order)):
+            var sname = schema_order[s_idx]
+            var sopt = schemas.get(sname)
+            if not sopt:
+                continue
+            ref sdef = sopt.value()
+            out += "    " + _yaml_scalar(sname) + ":\n"
+            out += "      type: object\n"
+            if len(sdef.fields) == 0:
+                out += "      properties: {}\n"
+            else:
+                out += "      properties:\n"
+                var req_fields = List[String]()
+                for f_idx in range(len(sdef.fields)):
+                    ref f = sdef.fields[f_idx]
+                    out += "        " + _yaml_scalar(f.name) + ":\n"
+                    out += _mojo_type_to_yaml_schema(f.field_type, 10)
+                    if f.required:
+                        req_fields.append(f.name)
+                if len(req_fields) > 0:
+                    out += "      required:\n"
+                    for rq_idx in range(len(req_fields)):
+                        out += (
+                            "        - "
+                            + _yaml_scalar(req_fields[rq_idx])
+                            + "\n"
+                        )
+
+    return out^
+
+
+def build_openapi_specs(
+    mut ctx: ResolveContext,
+    user_file: String,
+    routes: Dict[String, String],
+    handler_dtos: Dict[String, String],
+) raises -> Tuple[String, String]:
+    var openapi_routes = List[OpenAPIRoute]()
+    var schemas = Dict[String, StructDef]()
+    var schema_order = List[String]()
+    var tried_structs = Dict[String, Bool]()
+
+    for orig_key in routes.keys():
+        var key = orig_key
+        var is_upload = key.startswith("UPLOAD:")
+        if is_upload:
+            key = _utf8_slice(key, 7, len(key.as_bytes()))
+
+        var colon = key.find(":")
+        if colon == -1:
+            continue
+        var method = _utf8_slice(key, 0, colon)
+        var raw_path = _utf8_slice(key, colon + 1, len(key.as_bytes()))
+        var handler = routes.get(orig_key, "")
+        if handler == "":
+            continue
+
+        var parsed = _parse_openapi_path(raw_path)
+        var dto_type = handler_dtos.get(handler, "")
+
+        ctx.visited = Dict[String, Bool]()
+        var doc_opt = find_handler_doc_in_file(ctx, user_file, handler)
+        var doc = doc_opt.take() if doc_opt else HandlerDoc()
+
+        if dto_type != "":
+            _resolve_schemas_recursive(
+                ctx,
+                user_file,
+                dto_type,
+                schemas,
+                schema_order,
+                tried_structs,
+            )
+
+        for r_idx in range(len(doc.responses)):
+            if doc.responses[r_idx].schema_type != "":
+                _resolve_schemas_recursive(
+                    ctx,
+                    user_file,
+                    doc.responses[r_idx].schema_type,
+                    schemas,
+                    schema_order,
+                    tried_structs,
+                )
+
+        openapi_routes.append(
+            OpenAPIRoute(
+                method=method,
+                raw_path=raw_path,
+                openapi_path=parsed.openapi_path,
+                path_params=parsed.params.copy(),
+                handler=handler,
+                dto_type=dto_type,
+                is_upload=is_upload,
+                doc=doc^,
+            )
+        )
+
+    var json_spec = emit_openapi_json(openapi_routes, schemas, schema_order)
+    var yaml_spec = emit_openapi_yaml(openapi_routes, schemas, schema_order)
+    return (json_spec^, yaml_spec^)
+
+
+def generate_openapi_handlers_code(openapi_json: String) -> String:
+    var docs_html = (
+        '<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="utf-8"'
+        ' />\n  <meta name="viewport" content="width=device-width,'
+        ' initial-scale=1" />\n  <title>'
+        + String(OPENAPI_TITLE)
+        + " - Docs</title>\n"
+        "</head>\n"
+        "<body>\n"
+        '  <div id="app"></div>\n'
+        '  <script type="module">\n'
+        "    import { createApiReference } from"
+        " 'https://cdn.jsdelivr.net/npm/@scalar/api-reference/esm.js'\n"
+        "    createApiReference('#app', {\n"
+        "      url: '/openapi.json',\n"
+        "    })\n"
+        "  </script>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+
+    #     var docs_html = (
+    #    "<!DOCTYPE html>\n"
+    #    '<html lang="en">\n'
+    #    "<head>\n"
+    #    '  <meta charset="UTF-8" />\n'
+    #    "  <title>"
+    #    + String(OPENAPI_TITLE)
+    #    + " - Docs</title>\n"
+    #    '  <link rel="stylesheet"'
+    #    ' href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" />\n'
+    #    "</head>\n"
+    #    "<body>\n"
+    #    '  <div id="swagger-ui"></div>\n'
+    #    '  <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>\n'
+    #    "  <script>\n"
+    #    "    window.onload = function() {\n"
+    #    "      SwaggerUIBundle({ url: '/openapi.json', dom_id: '#swagger-ui' });\n"
+    #    "    };\n"
+    #    "  </script>\n"
+    #    "</body>\n"
+    #    "</html>\n"
+    # )
+
+    var code = (
+        'comptime __MOJELLY_OPENAPI_JSON: StaticString = "'
+        + _json_escape_utf8(openapi_json)
+        + '"\n'
+    )
+    code += (
+        'comptime __MOJELLY_OPENAPI_DOCS_HTML: StaticString = "'
+        + _json_escape_utf8(docs_html)
+        + '"\n\n'
+    )
+    code += (
+        "def __mojelly_openapi_json(mut req: HTTPRequest) -> HTTPResponse:\n"
+    )
+    code += "    var resp = HTTPResponse(200, String(__MOJELLY_OPENAPI_JSON))\n"
+    code += "    resp.set_json()\n"
+    code += "    return resp^\n\n"
+    code += (
+        "def __mojelly_openapi_docs(mut req: HTTPRequest) -> HTTPResponse:\n"
+    )
+    code += (
+        "    var resp = HTTPResponse(200,"
+        " String(__MOJELLY_OPENAPI_DOCS_HTML))\n"
+    )
+    code += "    resp.set_html()\n"
+    code += "    return resp^\n\n"
+    return code^
+
+
 def generated_dto_wrapper_name(handler: String) -> String:
     var result = "__mojelly_dto_"
     var bytes = handler.as_bytes()
@@ -1013,6 +2561,34 @@ def generate_server(user_file: String) -> Optional[String]:
         except e:
             print("⚠️ Error resolving DTO for", handler, ":", e)
 
+    var openapi_handlers_code = String()
+    comptime if GENERATE_OPENAPI:
+        try:
+            var specs = build_openapi_specs(
+                ctx, user_file, routes, handler_dtos
+            )
+            var openapi_json = specs[0]
+            var openapi_yaml = specs[1]
+
+            try:
+                mkdir("build")
+            except:
+                pass
+
+            _ = write_generated_file("build/openapi.json", openapi_json)
+            _ = write_generated_file("build/openapi.yaml", openapi_yaml)
+
+            comptime if SERVE_OPENAPI_DOCS:
+                openapi_handlers_code = generate_openapi_handlers_code(
+                    openapi_json
+                )
+                if "GET:/openapi.json" not in routes:
+                    routes["GET:/openapi.json"] = "__mojelly_openapi_json"
+                if "GET:/docs" not in routes:
+                    routes["GET:/docs"] = "__mojelly_openapi_docs"
+        except e:
+            print("⚠️ Error generating OpenAPI spec:", e)
+
     var dto_wrappers_code = generate_dto_wrappers_code(routes, handler_dtos)
     var dispatch_code = generate_dispatch_code(routes, handler_dtos)
     var routes_code = generate_routes_code(routes, handler_dtos)
@@ -1093,6 +2669,11 @@ from USER_FILE import *
 # ============================================================
 
 DTO_WRAPPERS_PLACEHOLDER
+# ============================================================
+# OPENAPI HANDLERS
+# ============================================================
+
+OPENAPI_HANDLERS_PLACEHOLDER
 # ============================================================
 # TYPE'S COMPTIMES
 # ============================================================
@@ -1509,6 +3090,9 @@ struct HTTPServer:
     )
     template = template.replace("JSON_IMPORT_PLACEHOLDER", json_import)
     template = template.replace("DTO_WRAPPERS_PLACEHOLDER", dto_wrappers_code)
+    template = template.replace(
+        "OPENAPI_HANDLERS_PLACEHOLDER", openapi_handlers_code
+    )
     template = template.replace("DISPATCH_PLACEHOLDER", dispatch_code)
     template = template.replace("ROUTES_PLACEHOLDER", routes_code)
     return Optional[String](template)
