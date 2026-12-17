@@ -2219,21 +2219,14 @@ def generate_openapi_handlers_code(openapi_json: String) -> String:
         '  <meta charset="UTF-8" />\n'
         "  <title>"
         + String(OPENAPI_TITLE)
-        + " - Docs</title>\n"
-        '  <link rel="stylesheet"'
-        ' href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" />\n'
-        "</head>\n"
-        "<body>\n"
-        '  <div id="swagger-ui"></div>\n'
-        '  <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>\n'
-        "  <script>\n"
-        "    window.onload = function() {\n"
-        "      SwaggerUIBundle({ url: '/openapi.json', dom_id: '#swagger-ui' });\n"
-        "    };\n"
-        "  </script>\n"
-        "</body>\n"
-        "</html>\n"
-     )
+        + ' - Docs</title>\n  <link rel="stylesheet"'
+        ' href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css"'
+        ' />\n</head>\n<body>\n  <div id="swagger-ui"></div>\n  <script'
+        ' src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>\n'
+        "  <script>\n    window.onload = function() {\n     "
+        " SwaggerUIBundle({ url: '/openapi.json', dom_id: '#swagger-ui'"
+        " });\n    };\n  </script>\n</body>\n</html>\n"
+    )
 
     var code = (
         'comptime __MOJELLY_OPENAPI_JSON: StaticString = "'
