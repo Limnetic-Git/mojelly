@@ -2213,47 +2213,20 @@ def build_openapi_specs(
 
 def generate_openapi_handlers_code(openapi_json: String) -> String:
     var docs_html = (
-        '<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="utf-8"'
-        ' />\n  <meta name="viewport" content="width=device-width,'
-        ' initial-scale=1" />\n  <title>'
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '  <meta charset="UTF-8" />\n'
+        "  <title>"
         + String(OPENAPI_TITLE)
-        + " - Docs</title>\n"
-        "</head>\n"
-        "<body>\n"
-        '  <div id="app"></div>\n'
-        '  <script type="module">\n'
-        "    import { createApiReference } from"
-        " 'https://cdn.jsdelivr.net/npm/@scalar/api-reference/esm.js'\n"
-        "    createApiReference('#app', {\n"
-        "      url: '/openapi.json',\n"
-        "    })\n"
-        "  </script>\n"
-        "</body>\n"
-        "</html>\n"
+        + ' - Docs</title>\n  <link rel="stylesheet"'
+        ' href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css"'
+        ' />\n</head>\n<body>\n  <div id="swagger-ui"></div>\n  <script'
+        ' src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>\n'
+        "  <script>\n    window.onload = function() {\n     "
+        " SwaggerUIBundle({ url: '/openapi.json', dom_id: '#swagger-ui'"
+        " });\n    };\n  </script>\n</body>\n</html>\n"
     )
-
-    #     var docs_html = (
-    #    "<!DOCTYPE html>\n"
-    #    '<html lang="en">\n'
-    #    "<head>\n"
-    #    '  <meta charset="UTF-8" />\n'
-    #    "  <title>"
-    #    + String(OPENAPI_TITLE)
-    #    + " - Docs</title>\n"
-    #    '  <link rel="stylesheet"'
-    #    ' href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" />\n'
-    #    "</head>\n"
-    #    "<body>\n"
-    #    '  <div id="swagger-ui"></div>\n'
-    #    '  <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>\n'
-    #    "  <script>\n"
-    #    "    window.onload = function() {\n"
-    #    "      SwaggerUIBundle({ url: '/openapi.json', dom_id: '#swagger-ui' });\n"
-    #    "    };\n"
-    #    "  </script>\n"
-    #    "</body>\n"
-    #    "</html>\n"
-    # )
 
     var code = (
         'comptime __MOJELLY_OPENAPI_JSON: StaticString = "'

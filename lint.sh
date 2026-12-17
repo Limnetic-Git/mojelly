@@ -46,6 +46,13 @@ else
     ERRORS=$((ERRORS + 1))
 fi
 
+if gcc -fsyntax-only -Wall -Wextra -Werror -pedantic src_c/websocket.c -I/usr/include -I/usr/local/include; then
+    echo -e "${GREEN}✔ src_c/websocket.c passes strict C checks${NC}\n"
+else
+    echo -e "${RED}✘ src_c/websocket.c has compiler warnings or syntax errors${NC}\n"
+    ERRORS=$((ERRORS + 1))
+fi
+
 # 3. Python Test Syntax Check
 echo -e "▶ Checking Python test suite syntax..."
 if python3 -m py_compile tests/test_e2e_server.py tests/test_limits_e2e.py tests/test_routing_e2e.py tests/test_protocol_e2e.py tests/e2e_common.py; then

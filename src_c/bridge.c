@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "multipart_parser.h"
+#include "websocket.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -68,6 +69,7 @@ static int g_log_level = 0;
 #endif
 
 static _Thread_local int current_thread_id = -1;
+static _Thread_local void *tl_worker_router = NULL;
 
 /* ================= Config ================= */
 
@@ -82,6 +84,8 @@ static _Thread_local int current_thread_id = -1;
 #define CTX_SLAB_MAX 1024
 #define WRITE_REQ_POOL_MAX 4096
 #define MAX_UPLOAD_ROUTES 64
+#define MAX_STATIC_MOUNTS 16
+#define MAX_MULTIPART_PARTS 100
 #define SENDFILE_CHUNK_SIZE (512 * 1024)
 #define SENDFILE_RETRY_MS 1
 #define STATIC_SMALL_FILE_MAX (32 * 1024)
@@ -100,7 +104,7 @@ static size_t g_max_header_size = 64UL << 10;
 static size_t g_max_body_size = 10UL << 20;
 static size_t g_max_file_size = 100UL << 20;
 static size_t g_max_field_size = 1UL << 20; /* 1 MB per text field */
-static int g_max_parts = 100; /* max number of parts (files + fields) */
+static int g_max_parts = MAX_MULTIPART_PARTS;
 static long g_idle_timeout_ms = 60 * 1000;
 static long g_request_timeout_ms = 30 * 1000;
 static long g_shutdown_timeout_ms = 30 * 1000;
@@ -124,6 +128,17 @@ static const uint8_t g_tchar[256] = {
     ['r'] = 1, ['s'] = 1, ['t'] = 1, ['u'] = 1, ['v'] = 1, ['w'] = 1,
     ['x'] = 1, ['y'] = 1, ['z'] = 1, ['|'] = 1, ['~'] = 1};
 
+/* ================= Small string helpers ================= */
+
+static void safe_copy(char *dst, size_t dstsz, const char *at, size_t length) {
+  if (dstsz == 0)
+    return;
+  size_t n = length < dstsz - 1 ? length : dstsz - 1;
+  if (n > 0)
+    memcpy(dst, at, n);
+  dst[n] = '\0';
+}
+
 /* ================= Static files config ================= */
 
 typedef struct {
@@ -132,15 +147,15 @@ typedef struct {
   char root_dir[PATH_MAX];
   size_t root_len;
   int root_fd;
-  int enabled;
-} static_config_t;
+} static_mount_t;
 
-static static_config_t g_static = {{0}, 0, {0}, 0, -1, 0};
+static static_mount_t g_static_mounts[MAX_STATIC_MOUNTS];
+static int g_static_count = 0;
 static int g_static_frozen = 0;
 static pthread_mutex_t g_static_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 #ifdef MOJELLY_HAVE_OPENAT2
-static _Atomic int g_openat2_unsupported = 0;
+static int g_openat2_unsupported = 0;
 #endif
 
 int mojelly_set_static_dir(const char *prefix, const char *dir) {
@@ -159,43 +174,69 @@ int mojelly_set_static_dir(const char *prefix, const char *dir) {
   if (rfd < 0)
     return -1;
 
-  pthread_mutex_lock(&g_static_mutex);
-  if (g_static_frozen) {
-    pthread_mutex_unlock(&g_static_mutex);
-    close(rfd);
-    return -1;
-  }
-
   size_t plen = strlen(prefix);
   while (plen > 1 && prefix[plen - 1] == '/')
     plen--;
-  if (plen >= sizeof(g_static.prefix)) {
+
+  pthread_mutex_lock(&g_static_mutex);
+  if (g_static_frozen || plen >= sizeof(g_static_mounts[0].prefix)) {
     pthread_mutex_unlock(&g_static_mutex);
     close(rfd);
     return -1;
   }
 
-  if (g_static.root_fd >= 0)
-    close(g_static.root_fd);
-  g_static.root_fd = rfd;
+  int count = __atomic_load_n(&g_static_count, __ATOMIC_RELAXED);
+  int target = -1;
+  for (int i = 0; i < count; i++) {
+    if (g_static_mounts[i].prefix_len == plen &&
+        memcmp(g_static_mounts[i].prefix, prefix, plen) == 0) {
+      target = i;
+      break;
+    }
+  }
 
-  memcpy(g_static.prefix, prefix, plen);
-  g_static.prefix[plen] = '\0';
-  g_static.prefix_len = plen;
+  if (target < 0) {
+    if (count >= MAX_STATIC_MOUNTS) {
+      pthread_mutex_unlock(&g_static_mutex);
+      close(rfd);
+      return -1;
+    }
+    target = count;
+  } else if (g_static_mounts[target].root_fd >= 0) {
+    close(g_static_mounts[target].root_fd);
+  }
+
+  static_mount_t *m = &g_static_mounts[target];
+  m->root_fd = rfd;
+  memcpy(m->prefix, prefix, plen);
+  m->prefix[plen] = '\0';
+  m->prefix_len = plen;
 
   size_t rlen = strlen(resolved);
-  memcpy(g_static.root_dir, resolved, rlen + 1);
-  g_static.root_len = rlen;
+  memcpy(m->root_dir, resolved, rlen + 1);
+  m->root_len = rlen;
 
-  __atomic_store_n(&g_static.enabled, 1, __ATOMIC_RELEASE);
-  fprintf(stderr, "[C] static dir mounted: %s -> %s\n", g_static.prefix,
-          g_static.root_dir);
+  if (target == count) {
+    __atomic_store_n(&g_static_count, count + 1, __ATOMIC_RELEASE);
+  }
+  fprintf(stderr, "[C] static dir mounted: %s -> %s\n", m->prefix, m->root_dir);
   pthread_mutex_unlock(&g_static_mutex);
   return 0;
 }
 
 static void freeze_static_config(void) {
   pthread_mutex_lock(&g_static_mutex);
+  int count = __atomic_load_n(&g_static_count, __ATOMIC_RELAXED);
+  /* Сортируем по убыванию длины префикса, чтобы / не перекрывал /assets */
+  for (int i = 1; i < count; i++) {
+    static_mount_t tmp = g_static_mounts[i];
+    int j = i - 1;
+    while (j >= 0 && g_static_mounts[j].prefix_len < tmp.prefix_len) {
+      g_static_mounts[j + 1] = g_static_mounts[j];
+      j--;
+    }
+    g_static_mounts[j + 1] = tmp;
+  }
   __atomic_store_n(&g_static_frozen, 1, __ATOMIC_RELEASE);
   pthread_mutex_unlock(&g_static_mutex);
 }
@@ -205,10 +246,11 @@ static void freeze_static_config(void) {
 typedef struct {
   char method[16];
   char path[256];
+  size_t path_len;
 } upload_route_t;
 
 static upload_route_t g_upload_routes[MAX_UPLOAD_ROUTES];
-static _Atomic int g_upload_route_count = 0;
+static int g_upload_route_count = 0;
 static int g_upload_routes_frozen = 0;
 static pthread_mutex_t g_upload_routes_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -223,25 +265,28 @@ void mojelly_register_upload_route(const char *method, const char *path) {
   int idx = __atomic_load_n(&g_upload_route_count, __ATOMIC_RELAXED);
   if (idx < MAX_UPLOAD_ROUTES) {
     upload_route_t *r = &g_upload_routes[idx];
-    strncpy(r->method, method, sizeof(r->method) - 1);
-    r->method[sizeof(r->method) - 1] = '\0';
-    strncpy(r->path, path, sizeof(r->path) - 1);
-    r->path[sizeof(r->path) - 1] = '\0';
+    safe_copy(r->method, sizeof(r->method), method, strlen(method));
+    safe_copy(r->path, sizeof(r->path), path, strlen(path));
+    r->path_len = strlen(r->path);
     __atomic_store_n(&g_upload_route_count, idx + 1, __ATOMIC_RELEASE);
     fprintf(stderr, "[C] registered upload route: %s %s\n", method, path);
   }
   pthread_mutex_unlock(&g_upload_routes_mutex);
 }
 
-static int is_upload_route(const char *method, const char *path) {
-  int count = __atomic_load_n(&g_upload_route_count, __ATOMIC_RELAXED);
-  if (count == 0)
+static int is_upload_route(const char *method, const char *url,
+                           size_t url_len) {
+  int count = __atomic_load_n(&g_upload_route_count, __ATOMIC_ACQUIRE);
+  if (count == 0 || method == NULL || url == NULL)
     return 0;
-  if (method == NULL || path == NULL)
-    return 0;
+
+  const char *q = (const char *)memchr(url, '?', url_len);
+  size_t path_len = q ? (size_t)(q - url) : url_len;
+
   for (int i = 0; i < count; i++) {
-    if (strcmp(g_upload_routes[i].method, method) == 0 &&
-        strcmp(g_upload_routes[i].path, path) == 0) {
+    if (g_upload_routes[i].path_len == path_len &&
+        strcmp(g_upload_routes[i].method, method) == 0 &&
+        memcmp(g_upload_routes[i].path, url, path_len) == 0) {
       return 1;
     }
   }
@@ -374,24 +419,30 @@ static int buf_reserve_arena_hint(buffer_t *b, arena_t *a, size_t need,
       return -1;
     new_cap *= 2;
   }
-  if (b->arena_backed && a != NULL && new_cap <= ARENA_MAX_SIZE) {
-    if (b->data != NULL && a->base != NULL &&
-        b->data + b->cap == a->base + a->used) {
-      size_t base_off = (size_t)(b->data - a->base);
-      if (LIKELY(new_cap <= a->cap && base_off <= a->cap - new_cap)) {
-        a->used = base_off + new_cap;
+  if (b->arena_backed && a != NULL) {
+    /* Ленивая инициализация арены — чистые try_fast_get не выделяют 32 КБ */
+    if (UNLIKELY(a->base == NULL && new_cap <= ARENA_DEFAULT_SIZE)) {
+      arena_init(a, ARENA_DEFAULT_SIZE);
+    }
+    if (a->base != NULL && new_cap <= ARENA_MAX_SIZE) {
+      if (b->data != NULL && b->data + b->cap == a->base + a->used) {
+        size_t base_off = (size_t)(b->data - a->base);
+        if (LIKELY(new_cap <= a->cap && base_off <= a->cap - new_cap)) {
+          a->used = base_off + new_cap;
+          b->cap = new_cap;
+          return 0;
+        }
+      }
+      char *p = (char *)arena_alloc(a, new_cap);
+      if (LIKELY(p != NULL)) {
+        if (b->data && b->len)
+          memcpy(p, b->data, b->len);
+        b->data = p;
         b->cap = new_cap;
         return 0;
       }
     }
-    char *p = (char *)arena_alloc(a, new_cap);
-    if (LIKELY(p != NULL)) {
-      if (b->data && b->len)
-        memcpy(p, b->data, b->len);
-      b->data = p;
-      b->cap = new_cap;
-      return 0;
-    }
+    /* Переезд из арены в кучу: нельзя передавать arena-указатель в realloc */
     char *nd = (char *)malloc(new_cap);
     if (UNLIKELY(!nd))
       return -1;
@@ -420,6 +471,8 @@ static inline int buf_append_arena_hint(buffer_t *b, arena_t *a,
                                         size_t init_cap) {
   if (UNLIKELY(len == 0))
     return 0;
+  if (UNLIKELY(len > SIZE_MAX - 1 || b->len > SIZE_MAX - 1 - len))
+    return -1;
   if (UNLIKELY(b->cap < b->len + len + 1)) {
     if (UNLIKELY(buf_reserve_arena_hint(b, a, b->len + len + 1, init_cap) != 0))
       return -1;
@@ -494,6 +547,15 @@ typedef struct {
   multipart_parser *parser;
   char *boundary;
   mp_header_t last_header;
+  char cur_hdr_field[64];
+  size_t cur_hdr_field_len;
+  char cur_hdr_value[1024];
+  size_t cur_hdr_value_len;
+  int in_hdr_field;
+  int in_hdr_value;
+  int hdr_field_truncated;
+  int body_ended;
+
   char field_name[256];
   char filename[256];
   char content_type[128];
@@ -501,14 +563,13 @@ typedef struct {
   FILE *current_file;
   size_t current_size;
   size_t total_size;
-  int part_count;
   int error;
 
   buffer_t field_value;
-  mp_form_field_t form[100];
+  mp_form_field_t form[MAX_MULTIPART_PARTS];
   int form_count;
 
-  mp_file_part_t files[100];
+  mp_file_part_t files[MAX_MULTIPART_PARTS];
   int file_count;
 } multipart_state_t;
 
@@ -549,6 +610,8 @@ typedef struct client_ctx {
 
   static_state_t static_state;
   static_transfer_t *static_tx;
+
+  ws_conn_t *ws;
 } client_ctx_t;
 
 static _Thread_local client_ctx_t *tl_ctx_slab[CTX_SLAB_MAX];
@@ -717,7 +780,7 @@ static _Thread_local int wr_pool_len = 0;
 static inline write_req_t *wr_acquire(void) {
   write_req_t *wr = wr_pool;
   if (LIKELY(wr != NULL)) {
-    wr_pool = *(write_req_t **)wr;
+    wr_pool = (write_req_t *)wr->req.data;
     wr_pool_len--;
     return wr;
   }
@@ -729,14 +792,14 @@ static inline void wr_release(write_req_t *wr) {
     free(wr);
     return;
   }
-  *(write_req_t **)wr = wr_pool;
+  wr->req.data = wr_pool;
   wr_pool = wr;
   wr_pool_len++;
 }
 
 static void wr_pool_destroy_tl(void) {
   while (wr_pool != NULL) {
-    write_req_t *next = *(write_req_t **)wr_pool;
+    write_req_t *next = (write_req_t *)wr_pool->req.data;
     free(wr_pool);
     wr_pool = next;
   }
@@ -835,6 +898,8 @@ static void mojelly_init_settings(void) {
   if ((v = getenv("MOJELLY_SHUTDOWN_TIMEOUT")) && atol(v) > 0)
     g_shutdown_timeout_ms = atol(v) * 1000;
 
+  ws_init_settings();
+
   llhttp_settings_init(&g_settings);
   g_settings.on_message_begin = on_message_begin_c;
   g_settings.on_url = on_url_c;
@@ -871,6 +936,9 @@ static const char http_403[] =
 static const char http_404[] =
     "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nContent-Type: "
     "text/plain\r\nConnection: keep-alive\r\n\r\nNot Found";
+static const char http_404_close[] =
+    "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nContent-Type: "
+    "text/plain\r\nConnection: close\r\n\r\nNot Found";
 
 /* ================= Logging helpers ================= */
 
@@ -951,7 +1019,7 @@ static void on_read_c(uv_stream_t *client, ssize_t nread, const uv_buf_t *buf);
 static void send_response(uv_tcp_t *client, const char *response, size_t len,
                           int keep_alive, int owned);
 static void send_parse_error(client_ctx_t *ctx);
-static void execute_http_data(client_ctx_t *ctx, const char *data, size_t len);
+static void execute_http_data(client_ctx_t *ctx, char *data, size_t len);
 
 /* ================= Keep-alive reset ================= */
 
@@ -1025,6 +1093,11 @@ static void on_close_c(uv_handle_t *handle) {
     static_transfer_free(st);
     ctx->static_tx = NULL;
     ctx->static_state = STATIC_STATE_IDLE;
+  }
+
+  if (UNLIKELY(ctx->ws != NULL)) {
+    ws_on_close(ctx->ws);
+    ctx->ws = NULL;
   }
 
   ctx_free(ctx);
@@ -1167,29 +1240,29 @@ static const char *get_mime_type(const char *path) {
   return "application/octet-stream";
 }
 
-static int open_static_file(const char *url, size_t url_len, int *out_fd,
-                            struct stat *out_st, char *out_mime_path,
-                            size_t out_mime_sz) {
+static int open_static_file(const static_mount_t *m, const char *url,
+                            size_t url_len, int *out_fd, struct stat *out_st,
+                            char *out_mime_path, size_t out_mime_sz) {
   *out_fd = -1;
   if (url == NULL || url_len == 0)
     return 1;
 
   const char *rel = NULL;
   size_t rem_len = 0;
-  if (g_static.prefix_len == 1 && g_static.prefix[0] == '/') {
+  if (m->prefix_len == 1 && m->prefix[0] == '/') {
     if (url[0] != '/')
       return 1;
     rel = url + 1;
     rem_len = url_len - 1;
   } else {
-    if (url_len <= g_static.prefix_len)
+    if (url_len <= m->prefix_len)
       return 1;
-    if (memcmp(url, g_static.prefix, g_static.prefix_len) != 0)
+    if (memcmp(url, m->prefix, m->prefix_len) != 0)
       return 1;
-    if (url[g_static.prefix_len] != '/')
+    if (url[m->prefix_len] != '/')
       return 1;
-    rel = url + g_static.prefix_len + 1;
-    rem_len = url_len - g_static.prefix_len - 1;
+    rel = url + m->prefix_len + 1;
+    rem_len = url_len - m->prefix_len - 1;
   }
 
   size_t rel_len = 0;
@@ -1204,7 +1277,7 @@ static int open_static_file(const char *url, size_t url_len, int *out_fd,
     return -2;
 
 #ifdef MOJELLY_HAVE_OPENAT2
-  if (LIKELY(g_static.root_fd >= 0 &&
+  if (LIKELY(m->root_fd >= 0 &&
              !__atomic_load_n(&g_openat2_unsupported, __ATOMIC_RELAXED))) {
     const char *sub = decoded;
     while (*sub == '/')
@@ -1217,7 +1290,7 @@ static int open_static_file(const char *url, size_t url_len, int *out_fd,
     how.flags = O_RDONLY | O_CLOEXEC;
     how.resolve = RESOLVE_BENEATH;
 
-    long fd = syscall(SYS_openat2, g_static.root_fd, sub, &how, sizeof(how));
+    long fd = syscall(SYS_openat2, m->root_fd, sub, &how, sizeof(how));
     if (fd >= 0) {
       if (fstat((int)fd, out_st) != 0 || !S_ISREG(out_st->st_mode)) {
         close((int)fd);
@@ -1244,19 +1317,21 @@ static int open_static_file(const char *url, size_t url_len, int *out_fd,
 #endif
 
   char candidate[PATH_MAX];
-  int n = snprintf(candidate, sizeof(candidate), "%s/%s", g_static.root_dir,
-                   decoded);
-  if (n < 0 || (size_t)n >= sizeof(candidate))
+  size_t dlen = strlen(decoded);
+  if (m->root_len + 1 + dlen >= sizeof(candidate))
     return -2;
+  memcpy(candidate, m->root_dir, m->root_len);
+  candidate[m->root_len] = '/';
+  memcpy(candidate + m->root_len + 1, decoded, dlen + 1);
 
   char resolved[PATH_MAX];
   if (realpath(candidate, resolved) == NULL)
     return -1;
 
-  if (strncmp(resolved, g_static.root_dir, g_static.root_len) != 0)
+  if (strncmp(resolved, m->root_dir, m->root_len) != 0)
     return -2;
-  if (!(g_static.root_len == 1 && g_static.root_dir[0] == '/')) {
-    char boundary = resolved[g_static.root_len];
+  if (!(m->root_len == 1 && m->root_dir[0] == '/')) {
+    char boundary = resolved[m->root_len];
     if (boundary != '/' && boundary != '\0')
       return -2;
   }
@@ -1390,7 +1465,7 @@ static void on_sendfile_cb(uv_fs_t *req) {
     st->offset += res;
     idle_touch(ctx, uv_now(ctx->client.loop));
     sendfile_next_chunk(ctx);
-  } else if (res == -UV_EAGAIN) {
+  } else if (res == UV_EAGAIN) {
     if (st->retry_timer == NULL) {
       st->retry_timer = (uv_timer_t *)malloc(sizeof(uv_timer_t));
       if (st->retry_timer == NULL) {
@@ -1445,31 +1520,48 @@ static void on_static_headers_written(uv_write_t *req, int status) {
 static NOINLINE int try_serve_static(client_ctx_t *ctx, int is_head,
                                      const char *method, const char *url,
                                      size_t url_len) {
+  int count = __atomic_load_n(&g_static_count, __ATOMIC_ACQUIRE);
   int fd = -1;
   struct stat st_buf;
   char mime_path[PATH_MAX];
-  int rc = open_static_file(url, url_len, &fd, &st_buf, mime_path,
-                            sizeof(mime_path));
-  if (rc == 1)
+  int matched = 0;
+
+  for (int i = 0; i < count; i++) {
+    const static_mount_t *m = &g_static_mounts[i];
+    int rc = open_static_file(m, url, url_len, &fd, &st_buf, mime_path,
+                              sizeof(mime_path));
+    if (rc == 1)
+      continue;
+
+    if (rc == -2) {
+      if (UNLIKELY(g_log_level >= 1))
+        log_request(method, url, url_len, 403, 0.0);
+      send_response(&ctx->client, http_403, sizeof(http_403) - 1, 0,
+                    MOJO_RESP_BORROWED);
+      return 1;
+    }
+
+    if (fd < 0) {
+      if (m->prefix_len == 1 && m->prefix[0] == '/')
+        continue;
+      if (UNLIKELY(g_log_level >= 1))
+        log_request(method, url, url_len, 404, 0.0);
+      if (ctx->keep_alive) {
+        send_response(&ctx->client, http_404, sizeof(http_404) - 1, 1,
+                      MOJO_RESP_BORROWED);
+      } else {
+        send_response(&ctx->client, http_404_close, sizeof(http_404_close) - 1,
+                      0, MOJO_RESP_BORROWED);
+      }
+      return 1;
+    }
+
+    matched = 1;
+    break;
+  }
+
+  if (!matched)
     return 0;
-
-  if (rc == -2) {
-    if (UNLIKELY(g_log_level >= 1))
-      log_request(method, url, url_len, 403, 0.0);
-    send_response(&ctx->client, http_403, sizeof(http_403) - 1, 0,
-                  MOJO_RESP_BORROWED);
-    return 1;
-  }
-
-  if (fd < 0) {
-    if (g_static.prefix_len == 1 && g_static.prefix[0] == '/')
-      return 0;
-    if (UNLIKELY(g_log_level >= 1))
-      log_request(method, url, url_len, 404, 0.0);
-    send_response(&ctx->client, http_404, sizeof(http_404) - 1, ctx->keep_alive,
-                  MOJO_RESP_BORROWED);
-    return 1;
-  }
 
   const char *mime = get_mime_type(mime_path);
   int64_t file_size = (int64_t)st_buf.st_size;
@@ -1749,13 +1841,13 @@ static void send_response(uv_tcp_t *client, const char *response, size_t len,
 static int extract_status_from_response(const char *response, size_t resp_len) {
   if (response == NULL || resp_len < 12)
     return 500;
-  if (response[0] != 'H' || response[1] != 'T' || response[2] != 'T' ||
-      response[3] != 'P' || response[4] != '/')
+  if (memcmp(response, "HTTP/", 5) != 0)
     return 200;
-  const char *p = response;
-  while (*p && *p != ' ')
+  const char *p = response + 5;
+  const char *end = response + resp_len;
+  while (p < end && *p != ' ')
     p++;
-  if (!*p)
+  if (p + 1 + HTTP_STATUS_DIGITS > end)
     return 200;
   p++;
   int status = 0;
@@ -1768,14 +1860,6 @@ static int extract_status_from_response(const char *response, size_t resp_len) {
 }
 
 /* ================= multipart helpers ================= */
-
-static void safe_copy(char *dst, size_t dstsz, const char *at, size_t length) {
-  if (dstsz == 0)
-    return;
-  size_t n = length < dstsz - 1 ? length : dstsz - 1;
-  memcpy(dst, at, n);
-  dst[n] = '\0';
-}
 
 static const char *find_ci(const char *hay, size_t haylen, const char *needle) {
   size_t nlen = strlen(needle);
@@ -1819,28 +1903,9 @@ static void sanitize_filename(char *name) {
   }
 }
 
-static int mp_on_header_field(multipart_parser *p, const char *at,
-                              size_t length) {
-  client_ctx_t *ctx = (client_ctx_t *)multipart_parser_get_data(p);
-  multipart_state_t *mp = ctx->mp;
-  if (mp == NULL)
-    return -1;
-  if (length >= 19 && strncasecmp(at, "Content-Disposition", 19) == 0) {
-    mp->last_header = MP_HDR_CONTENT_DISPOSITION;
-  } else if (length >= 12 && strncasecmp(at, "Content-Type", 12) == 0) {
-    mp->last_header = MP_HDR_CONTENT_TYPE;
-  } else {
-    mp->last_header = MP_HDR_OTHER;
-  }
-  return 0;
-}
-
-static int mp_on_header_value(multipart_parser *p, const char *at,
-                              size_t length) {
-  client_ctx_t *ctx = (client_ctx_t *)multipart_parser_get_data(p);
-  multipart_state_t *mp = ctx->mp;
-  if (mp == NULL)
-    return -1;
+static void mp_finalize_header(multipart_state_t *mp) {
+  const char *at = mp->cur_hdr_value;
+  size_t length = mp->cur_hdr_value_len;
 
   if (mp->last_header == MP_HDR_CONTENT_DISPOSITION) {
     const char *name_p = find_ci(at, length, "name=\"");
@@ -1863,6 +1928,111 @@ static int mp_on_header_value(multipart_parser *p, const char *at,
   } else if (mp->last_header == MP_HDR_CONTENT_TYPE) {
     safe_copy(mp->content_type, sizeof(mp->content_type), at, length);
   }
+
+  mp->cur_hdr_field_len = 0;
+  mp->cur_hdr_value_len = 0;
+  mp->in_hdr_field = 0;
+  mp->in_hdr_value = 0;
+  mp->hdr_field_truncated = 0;
+  mp->last_header = MP_HDR_NONE;
+}
+
+static int mp_open_temp_file(multipart_state_t *mp) {
+  char tmpl[] = "/tmp/mojelly-upload-XXXXXX";
+  int fd = mkstemp(tmpl);
+  if (fd < 0) {
+    mp->error = 1;
+    return -1;
+  }
+  mp->current_file = fdopen(fd, "wb");
+  if (!mp->current_file) {
+    close(fd);
+    unlink(tmpl);
+    mp->error = 1;
+    return -1;
+  }
+  setvbuf(mp->current_file, NULL, _IOFBF, 65536);
+  safe_copy(mp->temp_path, sizeof(mp->temp_path), tmpl, strlen(tmpl));
+  return 0;
+}
+
+static int mp_on_header_field(multipart_parser *p, const char *at,
+                              size_t length) {
+  client_ctx_t *ctx = (client_ctx_t *)multipart_parser_get_data(p);
+  multipart_state_t *mp = ctx->mp;
+  if (mp == NULL)
+    return -1;
+
+  if (mp->in_hdr_value) {
+    mp_finalize_header(mp);
+  }
+  if (!mp->in_hdr_field) {
+    mp->cur_hdr_field_len = 0;
+    mp->hdr_field_truncated = 0;
+    mp->in_hdr_field = 1;
+  }
+
+  size_t avail = sizeof(mp->cur_hdr_field) - 1 - mp->cur_hdr_field_len;
+  if (length > avail) {
+    mp->hdr_field_truncated = 1;
+    length = avail;
+  }
+  if (length > 0) {
+    memcpy(mp->cur_hdr_field + mp->cur_hdr_field_len, at, length);
+    mp->cur_hdr_field_len += length;
+  }
+  mp->cur_hdr_field[mp->cur_hdr_field_len] = '\0';
+  return 0;
+}
+
+static int mp_on_header_value(multipart_parser *p, const char *at,
+                              size_t length) {
+  client_ctx_t *ctx = (client_ctx_t *)multipart_parser_get_data(p);
+  multipart_state_t *mp = ctx->mp;
+  if (mp == NULL)
+    return -1;
+
+  if (mp->in_hdr_field) {
+    mp->in_hdr_field = 0;
+    mp->in_hdr_value = 1;
+    mp->cur_hdr_value_len = 0;
+    mp->cur_hdr_value[0] = '\0';
+
+    if (!mp->hdr_field_truncated && mp->cur_hdr_field_len == 19 &&
+        strncasecmp(mp->cur_hdr_field, "Content-Disposition", 19) == 0) {
+      mp->last_header = MP_HDR_CONTENT_DISPOSITION;
+    } else if (!mp->hdr_field_truncated && mp->cur_hdr_field_len == 12 &&
+               strncasecmp(mp->cur_hdr_field, "Content-Type", 12) == 0) {
+      mp->last_header = MP_HDR_CONTENT_TYPE;
+    } else {
+      mp->last_header = MP_HDR_OTHER;
+    }
+  }
+
+  if (!mp->in_hdr_value || mp->last_header == MP_HDR_OTHER)
+    return 0;
+
+  size_t avail = sizeof(mp->cur_hdr_value) - 1 - mp->cur_hdr_value_len;
+  size_t copy = length < avail ? length : avail;
+  if (copy > 0) {
+    memcpy(mp->cur_hdr_value + mp->cur_hdr_value_len, at, copy);
+    mp->cur_hdr_value_len += copy;
+    mp->cur_hdr_value[mp->cur_hdr_value_len] = '\0';
+  }
+  return 0;
+}
+
+static int mp_on_headers_complete(multipart_parser *p) {
+  client_ctx_t *ctx = (client_ctx_t *)multipart_parser_get_data(p);
+  multipart_state_t *mp = ctx->mp;
+  if (mp == NULL)
+    return -1;
+
+  if (mp->in_hdr_value) {
+    mp_finalize_header(mp);
+  }
+  mp->in_hdr_field = 0;
+  mp->hdr_field_truncated = 0;
   return 0;
 }
 
@@ -1871,9 +2041,16 @@ static int mp_on_part_data_begin(multipart_parser *p) {
   multipart_state_t *mp = ctx->mp;
   if (mp == NULL)
     return -1;
+
   mp->current_size = 0;
   mp->current_file = NULL;
   mp->temp_path[0] = '\0';
+  mp->cur_hdr_field_len = 0;
+  mp->cur_hdr_value_len = 0;
+  mp->in_hdr_field = 0;
+  mp->in_hdr_value = 0;
+  mp->hdr_field_truncated = 0;
+  mp->last_header = MP_HDR_NONE;
   buf_reset(&mp->field_value);
   return 0;
 }
@@ -1884,33 +2061,20 @@ static int mp_on_part_data(multipart_parser *p, const char *at, size_t length) {
   if (mp == NULL)
     return -1;
 
+  if (length > g_max_body_size || mp->total_size > g_max_body_size - length) {
+    mp->error = 1;
+    ctx->reject_status = 413;
+    return -1;
+  }
+
   if (mp->filename[0] != '\0') {
-    if (mp->current_file == NULL) {
-      char tmpl[] = "/tmp/mojelly-upload-XXXXXX";
-      int fd = mkstemp(tmpl);
-      if (fd < 0) {
-        mp->error = 1;
-        return -1;
-      }
-      mp->current_file = fdopen(fd, "wb");
-      if (!mp->current_file) {
-        close(fd);
-        unlink(tmpl);
-        mp->error = 1;
-        return -1;
-      }
-      setvbuf(mp->current_file, NULL, _IOFBF, 65536);
-      strncpy(mp->temp_path, tmpl, sizeof(mp->temp_path) - 1);
-      mp->temp_path[sizeof(mp->temp_path) - 1] = '\0';
-    }
-    if (mp->total_size + length > g_max_body_size) {
+    if (length > g_max_file_size ||
+        mp->current_size > g_max_file_size - length) {
       mp->error = 1;
       ctx->reject_status = 413;
       return -1;
     }
-    if (mp->current_size + length > g_max_file_size) {
-      mp->error = 1;
-      ctx->reject_status = 413;
+    if (mp->current_file == NULL && mp_open_temp_file(mp) != 0) {
       return -1;
     }
     size_t written = fwrite_unlocked(at, 1, length, mp->current_file);
@@ -1921,8 +2085,10 @@ static int mp_on_part_data(multipart_parser *p, const char *at, size_t length) {
     mp->current_size += length;
     mp->total_size += length;
   } else {
-    if (mp->field_value.len + length > g_max_field_size) {
+    if (length > g_max_field_size ||
+        mp->field_value.len > g_max_field_size - length) {
       mp->error = 1;
+      ctx->reject_status = 413;
       return -1;
     }
     if (buf_append_arena(&mp->field_value, &ctx->arena, at, length) != 0) {
@@ -1930,11 +2096,6 @@ static int mp_on_part_data(multipart_parser *p, const char *at, size_t length) {
       return -1;
     }
     mp->total_size += length;
-    if (mp->total_size > g_max_body_size) {
-      mp->error = 1;
-      ctx->reject_status = 413;
-      return -1;
-    }
   }
   return 0;
 }
@@ -1945,63 +2106,84 @@ static int mp_on_part_data_end(multipart_parser *p) {
   if (mp == NULL)
     return -1;
 
-  if (mp->current_file != NULL) {
+  int max_parts =
+      g_max_parts < MAX_MULTIPART_PARTS ? g_max_parts : MAX_MULTIPART_PARTS;
+
+  if (mp->filename[0] != '\0') {
+    if (mp->error || (mp->form_count + mp->file_count >= max_parts)) {
+      if (!mp->error)
+        ctx->reject_status = 413;
+      mp->error = 1;
+      if (mp->current_file != NULL) {
+        fclose(mp->current_file);
+        mp->current_file = NULL;
+      }
+      if (mp->temp_path[0]) {
+        unlink(mp->temp_path);
+        mp->temp_path[0] = '\0';
+      }
+      return -1;
+    }
+
+    /* Поддержка загрузки пустых (0-байтных) файлов */
+    if (mp->current_file == NULL && mp_open_temp_file(mp) != 0) {
+      return -1;
+    }
     if (fflush_unlocked(mp->current_file) != 0)
       mp->error = 1;
     if (fclose(mp->current_file) != 0)
       mp->error = 1;
     mp->current_file = NULL;
-    mp->part_count++;
 
-    if (!mp->error && mp->filename[0] != '\0') {
-      if (mp->file_count >= g_max_parts || mp->file_count >= 100) {
-        mp->error = 1;
-      } else {
-        mp_file_part_t *f = &mp->files[mp->file_count];
-        strncpy(f->name, mp->field_name, sizeof(f->name) - 1);
-        f->name[sizeof(f->name) - 1] = '\0';
-        strncpy(f->filename, mp->filename, sizeof(f->filename) - 1);
-        f->filename[sizeof(f->filename) - 1] = '\0';
-        strncpy(f->content_type, mp->content_type, sizeof(f->content_type) - 1);
-        f->content_type[sizeof(f->content_type) - 1] = '\0';
-        strncpy(f->path, mp->temp_path, sizeof(f->path) - 1);
-        f->path[sizeof(f->path) - 1] = '\0';
-        f->size = mp->current_size;
-        mp->file_count++;
+    if (mp->error) {
+      if (mp->temp_path[0]) {
+        unlink(mp->temp_path);
         mp->temp_path[0] = '\0';
       }
+      return -1;
     }
+
+    mp_file_part_t *f = &mp->files[mp->file_count];
+    safe_copy(f->name, sizeof(f->name), mp->field_name, strlen(mp->field_name));
+    safe_copy(f->filename, sizeof(f->filename), mp->filename,
+              strlen(mp->filename));
+    safe_copy(f->content_type, sizeof(f->content_type), mp->content_type,
+              strlen(mp->content_type));
+    safe_copy(f->path, sizeof(f->path), mp->temp_path, strlen(mp->temp_path));
+    f->size = mp->current_size;
+    mp->file_count++;
+    mp->temp_path[0] = '\0';
   } else {
     if (mp->field_name[0] != '\0' && !mp->error) {
-      if (mp->form_count >= g_max_parts || mp->form_count >= 100) {
+      if (mp->form_count + mp->file_count >= max_parts) {
         mp->error = 1;
-      } else {
-        mp_form_field_t *f = &mp->form[mp->form_count];
-        strncpy(f->name, mp->field_name, sizeof(f->name) - 1);
-        f->name[sizeof(f->name) - 1] = '\0';
-        f->value_len = mp->field_value.len;
-        if (f->value_len > 0) {
-          char *dst = (char *)arena_alloc(&ctx->arena, f->value_len + 1);
-          if (dst != NULL) {
-            f->arena_backed = 1;
-          } else {
-            dst = (char *)malloc(f->value_len + 1);
-            f->arena_backed = 0;
-          }
-          if (dst == NULL) {
-            mp->error = 1;
-          } else {
-            memcpy(dst, mp->field_value.data, f->value_len);
-            dst[f->value_len] = '\0';
-            f->value = dst;
-            mp->form_count++;
-          }
-        } else {
-          f->value = NULL;
-          f->arena_backed = 0;
-          mp->form_count++;
-        }
+        ctx->reject_status = 413;
+        return -1;
       }
+      mp_form_field_t *f = &mp->form[mp->form_count];
+      safe_copy(f->name, sizeof(f->name), mp->field_name,
+                strlen(mp->field_name));
+      f->value_len = mp->field_value.len;
+      if (f->value_len > 0) {
+        char *dst = (char *)arena_alloc(&ctx->arena, f->value_len + 1);
+        if (dst != NULL) {
+          f->arena_backed = 1;
+        } else {
+          dst = (char *)malloc(f->value_len + 1);
+          f->arena_backed = 0;
+        }
+        if (dst == NULL) {
+          mp->error = 1;
+          return -1;
+        }
+        memcpy(dst, mp->field_value.data, f->value_len);
+        dst[f->value_len] = '\0';
+        f->value = dst;
+      } else {
+        f->value = NULL;
+        f->arena_backed = 0;
+      }
+      mp->form_count++;
     }
     buf_reset(&mp->field_value);
   }
@@ -2014,7 +2196,10 @@ static int mp_on_part_data_end(multipart_parser *p) {
 }
 
 static int mp_on_body_end(multipart_parser *p) {
-  (void)p;
+  client_ctx_t *ctx = (client_ctx_t *)multipart_parser_get_data(p);
+  if (ctx != NULL && ctx->mp != NULL) {
+    ctx->mp->body_ended = 1;
+  }
   return 0;
 }
 
@@ -2023,6 +2208,7 @@ static multipart_parser_settings g_mp_settings = {
     .on_header_value = mp_on_header_value,
     .on_part_data = mp_on_part_data,
     .on_part_data_begin = mp_on_part_data_begin,
+    .on_headers_complete = mp_on_headers_complete,
     .on_part_data_end = mp_on_part_data_end,
     .on_body_end = mp_on_body_end,
 };
@@ -2114,13 +2300,13 @@ call_mojo_with_multipart(void *router, client_ctx_t *ctx, uint8_t method_id,
   int form_count = ctx->mp->form_count;
   int file_count = ctx->mp->file_count;
 
-  c_form_field_t form_arr[100];
+  c_form_field_t form_arr[MAX_MULTIPART_PARTS];
   for (int i = 0; i < form_count; i++) {
     form_arr[i].name = ctx->mp->form[i].name;
     form_arr[i].value = ctx->mp->form[i].value;
     form_arr[i].value_len = ctx->mp->form[i].value_len;
   }
-  c_file_part_t file_arr[100];
+  c_file_part_t file_arr[MAX_MULTIPART_PARTS];
   for (int i = 0; i < file_count; i++) {
     file_arr[i].name = ctx->mp->files[i].name;
     file_arr[i].filename = ctx->mp->files[i].filename;
@@ -2141,7 +2327,7 @@ static inline void dispatch_http_request(client_ctx_t *ctx, uint8_t method_id,
                                          const char *headers,
                                          size_t headers_len, const char *body,
                                          size_t body_len) {
-  if (UNLIKELY(__atomic_load_n(&g_static.enabled, __ATOMIC_RELAXED)) &&
+  if (UNLIKELY(__atomic_load_n(&g_static_count, __ATOMIC_RELAXED) > 0) &&
       (method_id == MOJELLY_METHOD_GET || method_id == MOJELLY_METHOD_HEAD)) {
     if (try_serve_static(ctx, method_id == MOJELLY_METHOD_HEAD, method, url,
                          url_len)) {
@@ -2157,7 +2343,7 @@ static inline void dispatch_http_request(client_ctx_t *ctx, uint8_t method_id,
   }
 
   struct timespec start, end;
-  int log_on = g_log_level >= 1;
+  int log_on = UNLIKELY(g_log_level >= 1);
   if (UNLIKELY(log_on))
     clock_gettime(CLOCK_MONOTONIC, &start);
 
@@ -2212,8 +2398,8 @@ typedef struct {
 } fast_req_t;
 
 /* Возвращает 1 при валидном полном GET HTTP/1.1 без тела прямо внутри буфера.
- * При любом сомнении / неполноте / ошибке возвращает 0 — запрос уходит в
- * llhttp. */
+ * При любом сомнении / неполноте / ошибке / Upgrade возвращает 0 — запрос
+ * уходит в llhttp. */
 static inline int try_fast_get(const char *data, size_t len, fast_req_t *out) {
   if (len < 18 || memcmp(data, "GET ", 4) != 0)
     return 0;
@@ -2272,12 +2458,18 @@ static inline int try_fast_get(const char *data, size_t len, fast_req_t *out) {
     size_t val_len = (size_t)(p - val_start);
 
     unsigned char c0 = (unsigned char)name_start[0] | 0x20;
-    if (UNLIKELY(c0 == 'c')) {
-      if (name_len == 14 &&
-          strncasecmp(name_start, "Content-Length", 14) == 0) {
+    switch (name_len) {
+    case 6:
+      if (UNLIKELY(c0 == 'e' && strncasecmp(name_start, "Expect", 6) == 0))
         return 0;
-      }
-      if (name_len == 10 && strncasecmp(name_start, "Connection", 10) == 0) {
+      break;
+    case 7:
+      if (UNLIKELY(c0 == 'u' && strncasecmp(name_start, "Upgrade", 7) == 0))
+        return 0;
+      break;
+    case 10:
+      if (UNLIKELY(c0 == 'c' &&
+                   strncasecmp(name_start, "Connection", 10) == 0)) {
         const char *v = val_start;
         size_t vl = val_len;
         while (vl > 0 && (*v == ' ' || *v == '\t')) {
@@ -2291,25 +2483,33 @@ static inline int try_fast_get(const char *data, size_t len, fast_req_t *out) {
         } else if (!(vl == 10 && strncasecmp(v, "keep-alive", 10) == 0)) {
           return 0;
         }
-      } else if (name_len == 12 &&
-                 strncasecmp(name_start, "Content-Type", 12) == 0) {
+      }
+      break;
+    case 12:
+      if (UNLIKELY(c0 == 'c' &&
+                   strncasecmp(name_start, "Content-Type", 12) == 0)) {
         const char *v = val_start;
         size_t vl = val_len;
         while (vl > 0 && (*v == ' ' || *v == '\t')) {
           v++;
           vl--;
         }
-        if (vl >= 19 && strncasecmp(v, "multipart/form-data", 19) == 0) {
+        if (vl >= 19 && strncasecmp(v, "multipart/form-data", 19) == 0)
           return 0;
-        }
       }
-    } else if (UNLIKELY(c0 == 't' && name_len == 17 &&
-                        strncasecmp(name_start, "Transfer-Encoding", 17) ==
-                            0)) {
-      return 0;
-    } else if (UNLIKELY(c0 == 'e' && name_len == 6 &&
-                        strncasecmp(name_start, "Expect", 6) == 0)) {
-      return 0;
+      break;
+    case 14:
+      if (UNLIKELY(c0 == 'c' &&
+                   strncasecmp(name_start, "Content-Length", 14) == 0))
+        return 0;
+      break;
+    case 17:
+      if (UNLIKELY(c0 == 't' &&
+                   strncasecmp(name_start, "Transfer-Encoding", 17) == 0))
+        return 0;
+      break;
+    default:
+      break;
     }
 
     p += 2;
@@ -2340,7 +2540,9 @@ static int on_message_begin_c(llhttp_t *parser) {
 }
 
 static inline int check_header_limit(client_ctx_t *ctx, size_t extra) {
-  if (UNLIKELY(ctx->url.len + ctx->headers.len + extra > g_max_header_size)) {
+  if (UNLIKELY(extra > g_max_header_size ||
+               ctx->url.len > g_max_header_size - extra ||
+               ctx->headers.len > g_max_header_size - extra - ctx->url.len)) {
     ctx->reject_status = 431;
     return -1;
   }
@@ -2402,7 +2604,7 @@ static NOINLINE int init_multipart_request(client_ctx_t *ctx, llhttp_t *parser,
                                            size_t ct_len) {
   const char *method = llhttp_method_name((llhttp_method_t)parser->method);
   ctx->expect_files = (method != NULL && ctx->url.data != NULL)
-                          ? is_upload_route(method, ctx->url.data)
+                          ? is_upload_route(method, ctx->url.data, ctx->url.len)
                           : 0;
   if (!ctx->expect_files) {
     ctx->reject_status = 415;
@@ -2477,7 +2679,8 @@ static int on_body_c(llhttp_t *parser, const char *at, size_t length) {
 
   if (UNLIKELY(ctx->is_multipart)) {
     if (ctx->mp == NULL || ctx->mp->parser == NULL || ctx->mp->error) {
-      ctx->reject_status = 400;
+      if (ctx->reject_status == 0)
+        ctx->reject_status = 400;
       return -1;
     }
     size_t parsed = multipart_parser_execute(ctx->mp->parser, at, length);
@@ -2491,7 +2694,8 @@ static int on_body_c(llhttp_t *parser, const char *at, size_t length) {
     return 0;
   }
 
-  if (UNLIKELY(ctx->body.len + length > g_max_body_size)) {
+  if (UNLIKELY(length > g_max_body_size ||
+               ctx->body.len > g_max_body_size - length)) {
     ctx->reject_status = 413;
     return -1;
   }
@@ -2501,10 +2705,42 @@ static int on_body_c(llhttp_t *parser, const char *at, size_t length) {
 static int on_message_complete_c(llhttp_t *parser) {
   client_ctx_t *ctx = (client_ctx_t *)parser->data;
 
-  if (UNLIKELY(ctx->mp != NULL && ctx->mp->error)) {
-    send_response(&ctx->client, http_500, sizeof(http_500) - 1, 0,
-                  MOJO_RESP_BORROWED);
+  if (UNLIKELY(ctx->is_multipart &&
+               (ctx->mp == NULL || ctx->mp->error || !ctx->mp->body_ended))) {
+    if (ctx->reject_status != 0) {
+      send_parse_error(ctx);
+    } else {
+      send_response(&ctx->client, http_400, sizeof(http_400) - 1, 0,
+                    MOJO_RESP_BORROWED);
+    }
     return HPE_PAUSED;
+  }
+
+  if (UNLIKELY(parser->upgrade)) {
+    void *router = ctx->router ? ctx->router : global_router;
+    ws_conn_t *ws = NULL;
+    int upg = ws_try_upgrade(
+        &ctx->client, on_close_c, router, http_method_id(parser->method),
+        ctx->url.data ? ctx->url.data : "", ctx->url.len,
+        ctx->headers.data ? ctx->headers.data : "", ctx->headers.len, &ws);
+    if (upg == 1) {
+      ctx->ws = ws;
+      /* Освобождаем HTTP-буферы и 32 КБ арену, снимаем с HTTP idle-таймаута */
+      buf_free(&ctx->url);
+      buf_free(&ctx->headers);
+      buf_free(&ctx->body);
+      buf_free(&ctx->pending);
+      arena_free(&ctx->arena);
+      idle_remove(ctx);
+      ctx->request_started_ms = 0;
+      ctx->llhttp_active = 0;
+      ctx->processing = 0;
+      return 0;
+    }
+    if (upg < 0) {
+      ctx->processing = 1;
+      return HPE_PAUSED;
+    }
   }
 
   const char *method = llhttp_method_name((llhttp_method_t)parser->method);
@@ -2544,12 +2780,32 @@ static NOINLINE void send_parse_error(client_ctx_t *ctx) {
   } else if (ctx->reject_status == 413) {
     resp = http_413;
     len = sizeof(http_413) - 1;
+  } else if (ctx->reject_status == 500) {
+    resp = http_500;
+    len = sizeof(http_500) - 1;
   }
   uv_read_stop((uv_stream_t *)&ctx->client);
   send_response(&ctx->client, resp, len, 0, MOJO_RESP_BORROWED);
 }
 
-static void execute_http_data(client_ctx_t *ctx, const char *data, size_t len) {
+static inline int append_pending_bounded(client_ctx_t *ctx, const char *data,
+                                         size_t rem) {
+  size_t max_pending = g_max_header_size + g_max_body_size;
+  if (rem > max_pending || ctx->pending.len > max_pending - rem) {
+    ctx->reject_status = 413;
+    send_parse_error(ctx);
+    return -1;
+  }
+  if (buf_append_arena(&ctx->pending, NULL, data, rem) != 0) {
+    uv_read_stop((uv_stream_t *)&ctx->client);
+    send_response(&ctx->client, http_500, sizeof(http_500) - 1, 0,
+                  MOJO_RESP_BORROWED);
+    return -1;
+  }
+  return 0;
+}
+
+static void execute_http_data(client_ctx_t *ctx, char *data, size_t len) {
   size_t pos = 0;
 
   /* Zero-copy fast-path для полных GET HTTP/1.1 запросов (включая pipelining)
@@ -2574,22 +2830,12 @@ static void execute_http_data(client_ctx_t *ctx, const char *data, size_t len) {
   }
 
   if (UNLIKELY(ctx->processing)) {
-    size_t rem = len - pos;
-    if (ctx->pending.len + rem > g_max_header_size + g_max_body_size) {
-      ctx->reject_status = 413;
-      send_parse_error(ctx);
-      return;
-    }
-    if (buf_append_arena(&ctx->pending, NULL, data + pos, rem) != 0) {
-      uv_read_stop((uv_stream_t *)&ctx->client);
-      send_response(&ctx->client, http_500, sizeof(http_500) - 1, 0,
-                    MOJO_RESP_BORROWED);
-    }
+    (void)append_pending_bounded(ctx, data + pos, len - pos);
     return;
   }
 
   /* Fallback на полноценный llhttp
-   * (POST/PUT/chunked/фрагментация/HTTP 1.0/ошибки) */
+   * (POST/PUT/chunked/фрагментация/HTTP 1.0/Upgrade/ошибки) */
   ctx->llhttp_active = 1;
   const char *ll_data = data + pos;
   size_t ll_len = len - pos;
@@ -2597,22 +2843,31 @@ static void execute_http_data(client_ctx_t *ctx, const char *data, size_t len) {
   if (LIKELY(err == HPE_OK))
     return;
 
+  if (err == HPE_PAUSED_UPGRADE) {
+    const char *err_pos = llhttp_get_error_pos(&ctx->parser);
+    if (ctx->ws != NULL) {
+      if (!uv_is_closing((uv_handle_t *)&ctx->client) && err_pos != NULL &&
+          err_pos >= ll_data && err_pos < ll_data + ll_len) {
+        size_t off = (size_t)(err_pos - data);
+        ws_on_read(ctx->ws, (uint8_t *)(data + off), len - off);
+      }
+      return;
+    }
+    llhttp_resume_after_upgrade(&ctx->parser);
+    if (!ctx->processing && !uv_is_closing((uv_handle_t *)&ctx->client) &&
+        err_pos != NULL && err_pos > ll_data && err_pos < ll_data + ll_len) {
+      size_t off = (size_t)(err_pos - data);
+      execute_http_data(ctx, data + off, len - off);
+    }
+    return;
+  }
+
   if (err == HPE_PAUSED) {
     if (ctx->processing && !uv_is_closing((uv_handle_t *)&ctx->client)) {
       const char *err_pos = llhttp_get_error_pos(&ctx->parser);
       if (err_pos != NULL && err_pos >= ll_data && err_pos < ll_data + ll_len) {
         size_t rem = (size_t)((ll_data + ll_len) - err_pos);
-        if (ctx->pending.len + rem > g_max_header_size + g_max_body_size) {
-          ctx->reject_status = 413;
-          send_parse_error(ctx);
-          return;
-        }
-        if (buf_append_arena(&ctx->pending, NULL, err_pos, rem) != 0) {
-          uv_read_stop((uv_stream_t *)&ctx->client);
-          send_response(&ctx->client, http_500, sizeof(http_500) - 1, 0,
-                        MOJO_RESP_BORROWED);
-          return;
-        }
+        (void)append_pending_bounded(ctx, err_pos, rem);
       }
     }
     return;
@@ -2626,25 +2881,18 @@ static void on_read_c(uv_stream_t *client, ssize_t nread, const uv_buf_t *buf) {
     client_ctx_t *ctx = (client_ctx_t *)client->data;
     if (UNLIKELY(ctx == NULL))
       return;
+    if (UNLIKELY(ctx->ws != NULL)) {
+      ws_on_read(ctx->ws, (uint8_t *)buf->base, (size_t)nread);
+      return;
+    }
+
     uint64_t now = uv_now(client->loop);
     idle_touch(ctx, now);
     if (ctx->request_started_ms == 0 && !ctx->processing)
       ctx->request_started_ms = now;
 
     if (UNLIKELY(ctx->processing)) {
-      if (ctx->pending.len + (size_t)nread >
-          g_max_header_size + g_max_body_size) {
-        ctx->reject_status = 413;
-        send_parse_error(ctx);
-        return;
-      }
-      if (buf_append_arena(&ctx->pending, NULL, buf->base, (size_t)nread) !=
-          0) {
-        uv_read_stop(client);
-        send_response((uv_tcp_t *)client, http_500, sizeof(http_500) - 1, 0,
-                      MOJO_RESP_BORROWED);
-        return;
-      }
+      (void)append_pending_bounded(ctx, buf->base, (size_t)nread);
     } else {
       execute_http_data(ctx, buf->base, (size_t)nread);
     }
@@ -2697,33 +2945,47 @@ static void sweep_timeouts_c(uv_timer_t *timer) {
       c = next;
     }
   }
+  ws_sweep_timeouts(now);
 }
 
 /* ================= graceful shutdown ================= */
 
-static uint64_t g_shutdown_started_ms = 0;
+typedef struct {
+  int stopped;
+  int started;
+  uint64_t started_ms;
+  uv_tcp_t *server;
+} shutdown_ctx_t;
 
 static void on_signal(uv_signal_t *handle, int signum) {
-  (void)signum;
+  (void)handle;
   if (g_shutdown)
     return;
   g_shutdown = 1;
-  g_shutdown_started_ms = uv_now(handle->loop);
   fprintf(stderr, "[C] Received signal %d, starting graceful shutdown...\n",
           signum);
 }
 
 static void check_shutdown_c(uv_timer_t *timer) {
-  int *stopped = (int *)timer->data;
-  if (!g_shutdown || *stopped)
+  shutdown_ctx_t *sc = (shutdown_ctx_t *)timer->data;
+  if (sc == NULL || sc->stopped || !g_shutdown)
     return;
+
   uint64_t now = uv_now(timer->loop);
+  if (!sc->started) {
+    sc->started = 1;
+    sc->started_ms = now;
+    if (sc->server != NULL && !uv_is_closing((uv_handle_t *)sc->server)) {
+      uv_close((uv_handle_t *)sc->server, NULL);
+    }
+    ws_worker_close_all();
+  }
+
   int drained = (conn_list == NULL);
-  int timed_out =
-      (g_shutdown_timeout_ms > 0) &&
-      (now - g_shutdown_started_ms > (uint64_t)g_shutdown_timeout_ms);
+  int timed_out = (g_shutdown_timeout_ms > 0) && (now > sc->started_ms) &&
+                  ((now - sc->started_ms) > (uint64_t)g_shutdown_timeout_ms);
   if (drained || timed_out) {
-    *stopped = 1;
+    sc->stopped = 1;
     fprintf(stderr, "[C] Shutdown (%s), stopping loop\n",
             timed_out && !drained ? "timeout" : "drained");
     uv_stop(timer->loop);
@@ -2754,10 +3016,7 @@ static void on_connection_c(uv_stream_t *server, int status) {
   uv_tcp_init(server->loop, &ctx->client);
   ctx->client.data = ctx;
 
-  ctx->router = global_router;
-  if (UNLIKELY(ctx->arena.base == NULL)) {
-    arena_init(&ctx->arena, ARENA_DEFAULT_SIZE);
-  }
+  ctx->router = tl_worker_router ? tl_worker_router : global_router;
   buf_init(&ctx->url);
   ctx->url.arena_backed = 1;
   buf_init(&ctx->headers);
@@ -2776,6 +3035,7 @@ static void on_connection_c(uv_stream_t *server, int status) {
   ctx->mp = NULL;
   ctx->static_state = STATIC_STATE_IDLE;
   ctx->static_tx = NULL;
+  ctx->ws = NULL;
 
   llhttp_init(&ctx->parser, HTTP_REQUEST, &g_settings);
   ctx->parser.data = ctx;
@@ -2869,9 +3129,11 @@ static void *thread_main(void *arg) {
   thread_args_t *args = (thread_args_t *)arg;
   int thread_id = args->thread_id;
   int port = args->port;
+  tl_worker_router = args->router ? args->router : global_router;
   free(args);
 
   current_thread_id = thread_id;
+  ws_worker_init(thread_id);
 
   int cpu_id = allowed_cpus[thread_id % num_allowed_cpus];
   cpu_set_t cpuset;
@@ -2883,17 +3145,20 @@ static void *thread_main(void *arg) {
 
   int server_fd = create_bound_socket(port);
   if (server_fd < 0) {
+    ws_worker_destroy();
     return NULL;
   }
 
   uv_loop_t *loop = (uv_loop_t *)malloc(sizeof(uv_loop_t));
   if (!loop) {
     close(server_fd);
+    ws_worker_destroy();
     return NULL;
   }
   if (uv_loop_init(loop) != 0) {
     free(loop);
     close(server_fd);
+    ws_worker_destroy();
     return NULL;
   }
 
@@ -2902,6 +3167,7 @@ static void *thread_main(void *arg) {
     uv_loop_close(loop);
     free(loop);
     close(server_fd);
+    ws_worker_destroy();
     return NULL;
   }
   uv_tcp_init(loop, server);
@@ -2914,6 +3180,7 @@ static void *thread_main(void *arg) {
     uv_loop_close(loop);
     free(server);
     free(loop);
+    ws_worker_destroy();
     return NULL;
   }
 
@@ -2924,16 +3191,16 @@ static void *thread_main(void *arg) {
     uv_loop_close(loop);
     free(server);
     free(loop);
+    ws_worker_destroy();
     return NULL;
   }
 
-  uv_timer_t *sweep = NULL;
-  if (g_idle_timeout_ms > 0 || g_request_timeout_ms > 0) {
-    sweep = (uv_timer_t *)malloc(sizeof(uv_timer_t));
-    if (sweep) {
-      uv_timer_init(loop, sweep);
-      uv_timer_start(sweep, sweep_timeouts_c, 1000, 1000);
-    }
+  /* Таймер запускаем всегда, чтобы ws_sweep_timeouts работал и при HTTP timeout
+   * = 0 */
+  uv_timer_t *sweep = (uv_timer_t *)malloc(sizeof(uv_timer_t));
+  if (sweep) {
+    uv_timer_init(loop, sweep);
+    uv_timer_start(sweep, sweep_timeouts_c, 1000, 1000);
   }
 
   uv_signal_t *sigint_h = (uv_signal_t *)malloc(sizeof(uv_signal_t));
@@ -2950,10 +3217,10 @@ static void *thread_main(void *arg) {
   }
 
   uv_timer_t *shutdown_timer = (uv_timer_t *)malloc(sizeof(uv_timer_t));
-  int shutdown_stopped = 0;
+  shutdown_ctx_t shutdown_ctx = {0, 0, 0, server};
   if (shutdown_timer) {
     uv_timer_init(loop, shutdown_timer);
-    shutdown_timer->data = &shutdown_stopped;
+    shutdown_timer->data = &shutdown_ctx;
     uv_timer_start(shutdown_timer, check_shutdown_c, 100, 100);
   }
 
@@ -2973,6 +3240,7 @@ static void *thread_main(void *arg) {
 
   ctx_slab_destroy_tl();
   wr_pool_destroy_tl();
+  ws_worker_destroy();
 
   free(shutdown_timer);
   free(sigint_h);

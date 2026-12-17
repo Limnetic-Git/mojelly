@@ -121,6 +121,17 @@ if [ "$NEED_REBUILD" = true ]; then
         echo "⚠️ multipart_parser.c not found, streaming multipart disabled"
     fi
 
+    if [ -f "websocket.c" ]; then
+        "$CC" -c websocket.c -o websocket.o \
+            -I/usr/include \
+            -I/usr/local/include \
+            $COMMON_CFLAGS
+        echo "✅ websocket.o built"
+    else
+        echo "❌ websocket.c not found!"
+        exit 1
+    fi
+
     "$CC" -c bridge_ssl.c -o bridge_ssl.o \
         -I/usr/include \
         -I/usr/include/openssl \
@@ -128,7 +139,7 @@ if [ "$NEED_REBUILD" = true ]; then
         $COMMON_CFLAGS \
         2>/dev/null || echo "⚠️ bridge_ssl.c not found or failed to compile"
 
-    OBJ_FILES="bridge.o"
+    OBJ_FILES="bridge.o websocket.o"
     if [ -f "multipart_parser.o" ]; then
         OBJ_FILES="$OBJ_FILES multipart_parser.o"
     fi
@@ -138,7 +149,7 @@ if [ "$NEED_REBUILD" = true ]; then
 
     rm -f ../lib/libmojelly.a
     ar rcs ../lib/libmojelly.a $OBJ_FILES
-    rm -f bridge.o multipart_parser.o bridge_ssl.o 2>/dev/null
+    rm -f bridge.o multipart_parser.o websocket.o bridge_ssl.o 2>/dev/null
     cd ..
 
     echo "✅ libmojelly.a rebuilt!"
